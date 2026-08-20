@@ -33,15 +33,22 @@ function isBlankCell(value) {
   return value === "" || value === null || value === undefined;
 }
 
+// Per-row shape test only — mostly text, at least two filled cells. Split
+// out from findHeaderRowIndex() (which additionally requires real data to
+// follow) so sheet-block-segmenter.js can reuse the exact same per-row
+// definition of "looks like a header" for its own, different purpose:
+// finding EVERY header-shaped row in a sheet, not just the first.
+function isHeaderShapedRow(row) {
+  const nonBlank = row.filter((c) => !isBlankCell(c));
+  if (nonBlank.length < 2) return false; // a lone title cell isn't a header row
+
+  const textCells = nonBlank.filter((c) => typeof c === "string" && isNaN(Number(c)));
+  return textCells.length / nonBlank.length >= 0.6;
+}
+
 function findHeaderRowIndex(values) {
   for (let i = 0; i < values.length; i++) {
-    const row = values[i];
-    const nonBlank = row.filter((c) => !isBlankCell(c));
-    if (nonBlank.length < 2) continue; // a lone title cell isn't a header row
-
-    const textCells = nonBlank.filter((c) => typeof c === "string" && isNaN(Number(c)));
-    const looksTextual = textCells.length / nonBlank.length >= 0.6;
-    if (!looksTextual) continue;
+    if (!isHeaderShapedRow(values[i])) continue;
 
     const hasDataBelow = values.slice(i + 1, i + 6).some((r) => r.some((c) => !isBlankCell(c)));
     if (!hasDataBelow) continue;
@@ -300,6 +307,8 @@ async function extractSheetSignalsFromWorksheet(context, sheet) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     findHeaderRowIndex,
+    isHeaderShapedRow,
+    isBlankCell,
     classifyCell,
     extractSheetSignals,
     extractWorkbookSignals,
