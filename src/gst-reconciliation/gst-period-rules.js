@@ -144,6 +144,8 @@ function buildPeriodFindings(pairType, taxHead, periods) {
       pairLabel: pairInfo.label,
       taxHead,
       month: c.month,
+      sideAValue: c.sideAValue,
+      sideBValue: c.sideBValue,
       diff: c.diff,
       scale: c.scale,
       citation: pairInfo.citation,

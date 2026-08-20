@@ -1909,6 +1909,16 @@ async function appendReportSectionWithReview(context, sheetName, marker, explana
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     writeGstReconciliationReport,
+    // Exported so other workflows (the GSTR-1/3B/Books period-
+    // reconciliation report writer) can reuse the same generic sheet-
+    // writing engine — review-note preservation, Reviewer Status/Note
+    // columns, rupee formatting, collapsible explanation block, freeze
+    // panes — instead of duplicating it. writeReportSheet is a closure
+    // over this file's OWN private helpers (getOrCreateCleanSheet,
+    // readPreservedReviewData, applyRupeeNumberFormat, buildRowKey,
+    // REVIEWER_HEADERS/REVIEWER_STATUS_OPTIONS); a caller in another file
+    // only ever needs this one exported entry point.
+    writeReportSheet,
     GST_REPORT_SHEET_NAMES,
     GST_EXPLAIN_SHEET_NAMES,
     GST_SUMMARY_ROW_TRACEABILITY,

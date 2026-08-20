@@ -46,6 +46,7 @@
     "test:gst-cross-sheet-column-search": "node src/gst-reconciliation/gst-cross-sheet-column-search-test.js",
     "test:gst-period-reconciliation": "node src/gst-reconciliation/gst-period-reconciliation-test.js",
     "test:gst-period-rules": "node src/gst-reconciliation/gst-period-rules-test.js",
+    "test:gst-period-report-writer": "node src/taskpane/gst-period-report-writer-test.js",
     "test:gst-column-pattern-key": "node src/gst-reconciliation/column-pattern-key-test.js",
     "test:column-pattern-store": "node server/column-pattern-store-test.js",
     "test:sheet-label-pattern-store": "node server/sheet-label-pattern-store-test.js",
