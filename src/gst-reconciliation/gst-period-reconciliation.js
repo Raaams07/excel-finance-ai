@@ -122,12 +122,15 @@ function isWithinTolerance(amount, scale) {
 
 // Compares one month's two reported sides for one tax head. Diff is
 // always sideA - sideB, computed here directly from the raw values —
-// never trust a pre-computed diff column.
-// -> { month, diff, scale, reconciled }
+// never trust a pre-computed diff column. Retains the raw sideA/sideB
+// values (not just diff/scale) because at least one downstream rule
+// (Rule 88C — see gst-period-rules.js) needs the absolute GSTR-3B
+// liability itself, not just how far apart the two sides are.
+// -> { month, sideAValue, sideBValue, diff, scale, reconciled }
 function comparePeriod(month, sideAValue, sideBValue) {
   const diff = sideAValue - sideBValue;
   const scale = Math.max(Math.abs(sideAValue), Math.abs(sideBValue));
-  return { month, diff, scale, reconciled: isWithinTolerance(diff, scale) };
+  return { month, sideAValue, sideBValue, diff, scale, reconciled: isWithinTolerance(diff, scale) };
 }
 
 // periods: [{ month, sideAValue, sideBValue }, ...] in chronological
