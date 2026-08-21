@@ -30,8 +30,17 @@
  * what's claimed — the right GSTIN, the right identifier/amount implied
  * by the claimed matchReason, the right date spread.
  *
- * Other finding types (rate mismatch, wrong head, RCM, period
- * reconciliation) are a later phase, not covered here yet.
+ * Phase 3: rate-mismatch flags — rate-mismatch-detector.js's
+ * detectRateMismatch() output. A single-row arithmetic check (unlike
+ * Phase 2's clustering), so this one IS a straightforward independent
+ * re-derivation: taxable value x rate% vs actual tax picked up, per
+ * flagged row, plus a scan for any row that independently exceeds
+ * tolerance but was never flagged at all (a false negative, the same
+ * "silently dropped" concern Phase 1's missing_from_summary check
+ * covers for vendors).
+ *
+ * Other finding types (wrong head, RCM, period reconciliation) are a
+ * later phase, not covered here yet.
  *
  * "Propose, don't auto-execute" applies here too, in a specific sense:
  * this module never overrides or discards the original detector's
@@ -41,6 +50,7 @@
  */
 
 const { DEFAULT_AMOUNT_TOLERANCE } = require("./duplicate-invoice-detector.js");
+const { TOLERANCE_FLOOR: RATE_MISMATCH_TOLERANCE_FLOOR, TOLERANCE_PERCENT: RATE_MISMATCH_TOLERANCE_PERCENT } = require("./rate-mismatch-detector.js");
 
 // Bug-catching tolerance for comparing the SAME figure computed two
 // different ways — not the business-policy noise tolerance (that's the
@@ -353,6 +363,122 @@ function verifyDuplicateClustersBySource(dupBySource) {
   };
 }
 
+/* ============================================================
+   Phase 3: rate mismatch
+   ============================================================ */
+
+const RATE_MISMATCH_FIELDS = ["taxableValue", "ratePercent", "expectedTotalTax", "actualTotalTax", "difference"];
+
+// Mirrors rate-mismatch-detector.js's normalizeRatePercent() rule (a
+// value strictly between 0 and 1 is treated as Excel's underlying
+// fraction for a %-formatted cell, e.g. 0.18 for "18%") --
+// independently reimplemented for the same reason as every other
+// *Independent helper in this file.
+function normalizeRatePercentIndependent(raw) {
+  const n = toNumberIndependent(raw);
+  return n > 0 && n < 1 ? n * 100 : n;
+}
+
+// Independently re-derives everything detectRateMismatch() computes for
+// ONE row, straight from the raw sheet -- never from the detector's
+// already-computed flagged-item fields.
+function independentlyComputeRateMismatchRow(dataRows, columns, rowIndex) {
+  const row = dataRows[rowIndex];
+  if (!row) return null;
+  const taxableValue = columns.taxableValue !== null && columns.taxableValue !== undefined ? toNumberIndependent(row[columns.taxableValue]) : 0;
+  const ratePercent = columns.rate !== null && columns.rate !== undefined ? normalizeRatePercentIndependent(row[columns.rate]) : 0;
+  const igst = columns.igst !== null && columns.igst !== undefined ? toNumberIndependent(row[columns.igst]) : 0;
+  const cgst = columns.cgst !== null && columns.cgst !== undefined ? toNumberIndependent(row[columns.cgst]) : 0;
+  const sgst = columns.sgst !== null && columns.sgst !== undefined ? toNumberIndependent(row[columns.sgst]) : 0;
+  const actualTotalTax = roundTo2Independent(igst + cgst + sgst);
+  const expectedTotalTax = roundTo2Independent((taxableValue * ratePercent) / 100);
+  const difference = roundTo2Independent(actualTotalTax - expectedTotalTax);
+  return { taxableValue, ratePercent, expectedTotalTax, actualTotalTax, difference };
+}
+
+// Same nil-rated/exempt and tolerance policy as detectRateMismatch()
+// (shared POLICY constants, not shared logic) -- used only by the
+// false-negative scan below, to decide whether an UNFLAGGED row should
+// have been flagged.
+function exceedsRateMismatchTolerance(recomputed, toleranceFloor, tolerancePercent) {
+  if (recomputed.expectedTotalTax === 0 && recomputed.actualTotalTax === 0) return false; // nil-rated/exempt or a blank row
+  const tolerance = Math.max(toleranceFloor, recomputed.expectedTotalTax * tolerancePercent);
+  return Math.abs(recomputed.difference) > tolerance;
+}
+
+// sourceInput: { values, headerRowIndex, columns } for ONE sheet -- read
+// straight from that sheet, never from the detector's already-computed
+// output.
+// flagged: detectRateMismatch()'s output.flagged for that SAME sheet.
+function verifyRateMismatchFindings(sourceInput, flagged, options) {
+  const toleranceFloor = (options && options.toleranceFloor) !== undefined ? options.toleranceFloor : RATE_MISMATCH_TOLERANCE_FLOOR;
+  const tolerancePercent = (options && options.tolerancePercent) !== undefined ? options.tolerancePercent : RATE_MISMATCH_TOLERANCE_PERCENT;
+  const dataRows = sourceInput.headerRowIndex === -1 ? sourceInput.values : sourceInput.values.slice(sourceInput.headerRowIndex + 1);
+  const columns = sourceInput.columns;
+
+  const flaggedRowIndices = new Set(flagged.map((f) => f.rowIndex));
+
+  const results = flagged.map((proposed) => {
+    const recomputed = independentlyComputeRateMismatchRow(dataRows, columns, proposed.rowIndex);
+    const disagreements = [];
+    if (!recomputed) {
+      disagreements.push({ field: "rowIndex", proposed: proposed.rowIndex, recomputed: "row not found at this index" });
+    } else {
+      RATE_MISMATCH_FIELDS.forEach((field) => {
+        const proposedValue = roundTo2Independent(proposed[field]);
+        const recomputedValue = roundTo2Independent(recomputed[field]);
+        if (Math.abs(proposedValue - recomputedValue) > AMOUNT_EPSILON) {
+          disagreements.push({ field, proposed: proposedValue, recomputed: recomputedValue });
+        }
+      });
+    }
+    return { rowIndex: proposed.rowIndex, gstin: proposed.gstin || null, status: disagreements.length === 0 ? "verified" : "disagreement", disagreements };
+  });
+
+  // False-negative scan: a row NEVER flagged at all, but whose
+  // independently recomputed figures actually exceed tolerance -- the
+  // same "silently dropped" concern as Phase 1's missing_from_summary.
+  dataRows.forEach((row, rowIndex) => {
+    if (flaggedRowIndices.has(rowIndex)) return;
+    const recomputed = independentlyComputeRateMismatchRow(dataRows, columns, rowIndex);
+    if (!recomputed) return;
+    if (exceedsRateMismatchTolerance(recomputed, toleranceFloor, tolerancePercent)) {
+      results.push({
+        rowIndex,
+        gstin: columns.gstin !== null && columns.gstin !== undefined ? row[columns.gstin] || null : null,
+        status: "disagreement",
+        disagreements: [{ field: "missing_from_flagged", proposed: null, recomputed: { expectedTotalTax: recomputed.expectedTotalTax, actualTotalTax: recomputed.actualTotalTax, difference: recomputed.difference } }],
+      });
+    }
+  });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
+// rateMismatchBySource: the SAME array shape mentorComputeGstReconciliation()
+// already builds via runStandingValidators() -- [{ sheetName, role,
+// values, headerRowIndex, columns, result: { applicable, flagged } }, ...],
+// one entry per source sheet.
+function verifyRateMismatchBySource(rateMismatchBySource) {
+  const results = [];
+  (rateMismatchBySource || []).forEach((source) => {
+    if (!source.result || !source.result.applicable) return;
+    const sourceInput = { values: source.values, headerRowIndex: source.headerRowIndex, columns: source.columns };
+    const perSourceResults = verifyRateMismatchFindings(sourceInput, source.result.flagged).results;
+    perSourceResults.forEach((r) => results.push({ ...r, sheetName: source.sheetName }));
+  });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     verifyVendorReconciliation,
@@ -363,5 +489,8 @@ if (typeof module !== "undefined" && module.exports) {
     verifyDuplicateClustersBySource,
     normalizeIdentifierIndependent,
     parseDateIndependent,
+    verifyRateMismatchFindings,
+    verifyRateMismatchBySource,
+    normalizeRatePercentIndependent,
   };
 }

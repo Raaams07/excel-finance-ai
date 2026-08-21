@@ -622,9 +622,17 @@ const VERIFICATION_FIELD_LABELS = {
   "books.sgst": "Books SGST",
   missing_from_summary: "Vendor missing from the proposed summary entirely",
   dateSpreadDays: "Cluster Date Spread (days)",
+  taxableValue: "Taxable Value",
+  ratePercent: "Rate (%)",
+  expectedTotalTax: "Expected Total Tax",
+  actualTotalTax: "Actual Total Tax",
+  difference: "Difference",
+  missing_from_flagged: "Row exceeds tolerance but was never flagged",
+  rowIndex: "Row Reference",
 };
 
 const VENDOR_MISMATCH_FINDING_TYPE = "Vendor Mismatch";
+const RATE_MISMATCH_FINDING_TYPE_PREFIX = "Rate Mismatch";
 
 // One row per (GSTIN, disagreeing field) — flattened rather than one row
 // per GSTIN, since a genuine bug could disagree on several fields for the
@@ -663,13 +671,44 @@ function duplicateClusterVerificationFlagRows(duplicateVerification) {
   return rows;
 }
 
-async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, sheetNames) {
+// One row per (flagged row, disagreeing field) — rateMismatchVerification
+// comes from finding-verifier.js's verifyRateMismatchBySource(), whose
+// per-row results already carry the source sheetName. GSTIN falls back
+// to a row reference when the sheet has no resolved GSTIN column at all
+// (rate mismatch only needs Rate + Taxable Value + a tax column, GSTIN
+// is read only for display — see rate-mismatch-detector.js).
+function rateMismatchVerificationFlagRows(rateMismatchVerification) {
+  const rows = [];
+  rateMismatchVerification.results.forEach((r) => {
+    if (r.status !== "disagreement") return;
+    const findingType = RATE_MISMATCH_FINDING_TYPE_PREFIX + " (" + r.sheetName + ")";
+    const gstinLabel = r.gstin || "(row " + r.rowIndex + ")";
+    r.disagreements.forEach((d) => {
+      if (d.field === "missing_from_flagged") {
+        rows.push([
+          gstinLabel,
+          findingType,
+          VERIFICATION_FIELD_LABELS.missing_from_flagged,
+          "(not flagged)",
+          "expected ₹" + d.recomputed.expectedTotalTax + ", actual ₹" + d.recomputed.actualTotalTax + ", diff ₹" + d.recomputed.difference,
+        ]);
+      } else {
+        rows.push([gstinLabel, findingType, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+      }
+    });
+  });
+  return rows;
+}
+
+async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, rateMismatchVerification, sheetNames) {
   const explanation = [
-    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch') and duplicate-invoice clusters ('GST - Duplicate Invoices').",
+    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch'), duplicate-invoice clusters ('GST - Duplicate Invoices'), and the rate-mismatch sanity check ('GST - Rate Mismatch').",
     "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN, a date spread, a match status) — investigate before trusting either side.",
     "Not auto-resolved — MENTOR does not decide which side is right.",
   ];
-  const rows = verificationFlagRows(vendorVerification).concat(duplicateClusterVerificationFlagRows(duplicateVerification));
+  const rows = verificationFlagRows(vendorVerification)
+    .concat(duplicateClusterVerificationFlagRows(duplicateVerification))
+    .concat(rateMismatchVerificationFlagRows(rateMismatchVerification));
   const result = await writeReportSheet(context, "GST - Verification Flags", explanation, VERIFICATION_FLAGS_HEADERS, rows, VERIFICATION_FLAGS_KEY_COLUMNS, VERIFICATION_FLAGS_RUPEE_COLUMNS);
   const itemMeta = rows.map((row, i) => ({ rowSpanStart: i, ...topIssueFromVerificationFlagRow(row) }));
   return attachTopIssueCandidates(result, "GST - Verification Flags", itemMeta);
@@ -1282,7 +1321,7 @@ async function writeGstReconciliationReport(context, data) {
     await writeIneligibleItcSheet(context, data.itcBySource, materialityThreshold),
     await writeDuplicateInvoicesSheet(context, data.dupBySource),
     await writeRateMismatchSheet(context, data.rateMismatchBySource || []),
-    await writeVerificationFlagsSheet(context, data.vendorVerification, data.duplicateVerification, data.sheetNames),
+    await writeVerificationFlagsSheet(context, data.vendorVerification, data.duplicateVerification, data.rateMismatchVerification, data.sheetNames),
   ];
   await writeSummarySheet(context, summary, data.sheetNames, materialityThreshold); // no row-level identity — not part of review-note preservation or Top Issues
   await context.sync();

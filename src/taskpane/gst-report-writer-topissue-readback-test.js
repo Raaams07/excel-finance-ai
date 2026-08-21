@@ -235,6 +235,15 @@ function runTests() {
   assert(dupFlag.amount === 97, "a duplicate-cluster disagreement's amount is likewise the absolute gap between proposed and recomputed numeric values");
   assert(dupFlag.reason.indexOf("Duplicate Cluster (2A)") !== -1, "reason distinguishes a duplicate-cluster finding from a vendor-mismatch one by its Finding Type label");
 
+  const rateFlagRow = ["27ABCDE1234F1Z5", "Rate Mismatch (Books)", "expectedTotalTax", 1500, 1800];
+  const rateFlag = topIssueFromVerificationFlagRow(rateFlagRow);
+  assert(rateFlag.amount === 300, "a rate-mismatch disagreement's amount is the absolute gap between the wrongly-proposed and correctly-recomputed expected tax");
+  assert(rateFlag.reason.indexOf("Rate Mismatch (Books)") !== -1, "reason distinguishes a rate-mismatch finding, and which sheet it came from, via its Finding Type label");
+
+  const missingFromFlaggedRow = ["(row 4)", "Rate Mismatch (2A)", "Row exceeds tolerance but was never flagged", "(not flagged)", "expected ₹1800, actual ₹800, diff ₹-1000"];
+  const missingFromFlagged = topIssueFromVerificationFlagRow(missingFromFlaggedRow);
+  assert(missingFromFlagged.amount === 0, "a missing-from-flagged row (both sides are text) reports amount 0, same treatment as the other text-only disagreement kinds");
+
   console.log("");
 }
 

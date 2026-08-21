@@ -241,6 +241,18 @@ async function runPass2(label, pass1Result, seededStores) {
       .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} (${r.sheetName}) -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
   }
 
+  // Phase 3: independent recheck of the rate-mismatch flags found for
+  // each source sheet.
+  const rmv = proposal.rateMismatchVerification;
+  if (rmv.disagreementCount === 0) {
+    console.log(`  Rate mismatch verification: OK -- 0 disagreements across ${rmv.totalChecked} row(s)`);
+  } else {
+    console.log(`  Rate mismatch verification: ${rmv.disagreementCount} DISAGREEMENT(S) across ${rmv.totalChecked} row(s) -- investigate:`);
+    rmv.results
+      .filter((r) => r.status === "disagreement")
+      .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} row ${r.rowIndex} (${r.sheetName}) -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
+  }
+
   if (label === "Basai Steel Traders Apr-Aug") {
     const diff = Math.abs(summary.totalTaxPerBooks - APR_AUG_EXPECTED_BOOKS_TOTAL);
     if (diff < 1) {

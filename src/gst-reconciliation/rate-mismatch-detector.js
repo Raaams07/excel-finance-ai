@@ -92,5 +92,5 @@ function detectRateMismatch(values, headerRowIndex, columns) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { detectRateMismatch, normalizeRatePercent };
+  module.exports = { detectRateMismatch, normalizeRatePercent, TOLERANCE_FLOOR, TOLERANCE_PERCENT };
 }

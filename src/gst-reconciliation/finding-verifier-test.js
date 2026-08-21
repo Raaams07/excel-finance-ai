@@ -27,6 +27,15 @@
  *   8. A cluster's claimed dateSpreadDays disagreeing with the members'
  *      own independently-parsed dates is caught.
  *
+ * Also proves the Phase 3 rate-mismatch check:
+ *   9. Against the REAL detector's own genuine flagged rows, the verifier
+ *      agrees -- zero false positives, same principle as (1) and (5).
+ *   10. A corrupted proposed field (e.g. a wrong expectedTotalTax) on an
+ *       already-flagged row is caught.
+ *   11. A row that genuinely exceeds tolerance but was never flagged at
+ *       all (a false negative -- the detector silently missed it) is
+ *       caught as "missing_from_flagged".
+ *
  * All data is synthetic/fictional — made-up vendor names and GSTINs
  * constructed purely to satisfy the legal GSTIN format (see gstin.js),
  * not sourced from any real company or real file.
@@ -38,6 +47,7 @@ const { extractSheetSignals } = require("../sheet-classifier/signal-extractor.js
 const { recognizeGstRole } = require("./gst-role-recognizer.js");
 const { reconcileGstr2aVsBooks } = require("./gstr2a-vs-books-reconciler.js");
 const { findDuplicateInvoices } = require("./duplicate-invoice-detector.js");
+const { detectRateMismatch } = require("./rate-mismatch-detector.js");
 const {
   verifyVendorReconciliation,
   independentlyAggregateByGstin,
@@ -47,6 +57,9 @@ const {
   verifyDuplicateClustersBySource,
   normalizeIdentifierIndependent,
   parseDateIndependent,
+  verifyRateMismatchFindings,
+  verifyRateMismatchBySource,
+  normalizeRatePercentIndependent,
 } = require("./finding-verifier.js");
 
 let failures = 0;
@@ -324,6 +337,102 @@ function runDuplicateHelpers() {
   console.log("");
 }
 
+// columns object shape matches identifyGstColumns()'s post-resolution
+// output — mirrors rate-mismatch-detector-test.js's own fixture exactly.
+const RATE_COLUMNS = { gstin: 0, invoiceNumber: 1, taxableValue: 2, rate: 3, igst: null, cgst: 4, sgst: 5 };
+const RATE_HEADER_ROW = ["GSTIN", "Inv No", "Taxable Value", "Rate", "CGST", "SGST"];
+
+function buildRateSourceInput(rows) {
+  return { values: [RATE_HEADER_ROW, ...rows], headerRowIndex: 0, columns: RATE_COLUMNS };
+}
+
+function runRateMismatchNoFalsePositives() {
+  console.log("-- Rate mismatch: no false positives against the REAL detector's own genuine flagged rows --\n");
+
+  const sourceInput = buildRateSourceInput([
+    [GSTIN_DUP, "INV-1", 10000, 18, 900, 900], // correct: 10000*18%=1800, CGST+SGST=1800
+    [GSTIN_DUP, "INV-2", 10000, 18, 400, 400], // wrong: CGST+SGST=800, expected 1800 -- a genuine mismatch
+  ]);
+  const detected = detectRateMismatch(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  assert(detected.flagged.length === 1, "sanity check: the real detector flags exactly the genuinely wrong row");
+
+  const verification = verifyRateMismatchFindings(sourceInput, detected.flagged);
+  assert(verification.totalChecked === 1, "one flagged row checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the detector's own correct flag");
+  assert(verification.results[0].status === "verified", "the individual result reports 'verified'");
+
+  console.log("");
+}
+
+function runRateMismatchCatchesCorruptedField() {
+  console.log("-- Rate mismatch: catches a corrupted proposed field on an already-flagged row --\n");
+
+  const sourceInput = buildRateSourceInput([[GSTIN_DUP, "INV-2", 10000, 18, 400, 400]]);
+  const detected = detectRateMismatch(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  const realFlag = detected.flagged[0];
+
+  // Simulate a bug: the proposed expectedTotalTax is reported as 1500
+  // instead of the real 1800 (10000 x 18%).
+  const corrupted = { ...realFlag, expectedTotalTax: 1500 };
+
+  const verification = verifyRateMismatchFindings(sourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the corrupted row is flagged");
+  const disagreement = verification.results[0].disagreements.find((d) => d.field === "expectedTotalTax");
+  assert(!!disagreement && disagreement.proposed === 1500 && disagreement.recomputed === 1800, "reports both the wrong proposed value and the correctly recomputed expected tax");
+
+  console.log("");
+}
+
+function runRateMismatchCatchesFalseNegative() {
+  console.log("-- Rate mismatch: catches a genuinely-wrong row that was never flagged at all --\n");
+
+  const sourceInput = buildRateSourceInput([
+    [GSTIN_DUP, "INV-1", 10000, 18, 900, 900], // correct
+    [GSTIN_DUP, "INV-2", 10000, 18, 400, 400], // genuinely wrong, but simulate a bug that dropped it from `flagged`
+  ]);
+
+  // Simulate the detector silently missing row 1 (as if a bug in its own
+  // loop skipped it) -- pass an EMPTY flagged list even though row 1 is
+  // a real mismatch.
+  const verification = verifyRateMismatchFindings(sourceInput, []);
+  assert(verification.disagreementCount === 1, "the silently-missed row is caught");
+  const missed = verification.results.find((r) => r.rowIndex === 1);
+  assert(!!missed, "the missed row's rowIndex (1) is identified");
+  assert(missed.disagreements[0].field === "missing_from_flagged", "flagged specifically as missing_from_flagged, distinct from a corrupted-value disagreement");
+  assert(missed.gstin === GSTIN_DUP, "the missed row's GSTIN is carried through for the report layer");
+
+  console.log("");
+}
+
+function runRateMismatchBySourceCombinesSheets() {
+  console.log("-- Rate mismatch: verifyRateMismatchBySource combines both sheets, tagging each result's source --\n");
+
+  const gstr2aSource = buildRateSourceInput([[GSTIN_DUP, "INV-1", 10000, 18, 400, 400]]);
+  const booksSource = buildRateSourceInput([[GSTIN_DUP, "INV-9", 5000, 12, 100, 100]]);
+
+  const rateMismatchBySource = [
+    { sheetName: "2A", role: "gstr2a", ...gstr2aSource, result: detectRateMismatch(gstr2aSource.values, gstr2aSource.headerRowIndex, gstr2aSource.columns) },
+    { sheetName: "Books", role: "purchase_register", ...booksSource, result: detectRateMismatch(booksSource.values, booksSource.headerRowIndex, booksSource.columns) },
+  ];
+
+  const verification = verifyRateMismatchBySource(rateMismatchBySource);
+  assert(verification.totalChecked === 2, "one genuine flagged row from each of the two sheets, both checked");
+  assert(verification.disagreementCount === 0, "both are correct, zero disagreements");
+  assert(verification.results.every((r) => r.sheetName === "2A" || r.sheetName === "Books"), "every result is tagged with which sheet it came from");
+
+  console.log("");
+}
+
+function runRateMismatchHelpers() {
+  console.log("-- Rate-mismatch independent helpers --\n");
+
+  assert(normalizeRatePercentIndependent(18) === 18, "a plain percent figure passes through unchanged");
+  assert(normalizeRatePercentIndependent(0.18) === 18, "a value in (0,1) is treated as Excel's underlying fraction for a %-formatted cell, matching rate-mismatch-detector.js's own documented rule");
+  assert(normalizeRatePercentIndependent(0) === 0, "zero stays zero (nil-rated), not misread as a fraction");
+
+  console.log("");
+}
+
 function run() {
   runNoFalsePositives();
   runCatchesCorruptedAmount();
@@ -336,6 +445,11 @@ function run() {
   runDuplicateCatchesWrongDateSpread();
   runDuplicateClustersBySource();
   runDuplicateHelpers();
+  runRateMismatchNoFalsePositives();
+  runRateMismatchCatchesCorruptedField();
+  runRateMismatchCatchesFalseNegative();
+  runRateMismatchBySourceCombinesSheets();
+  runRateMismatchHelpers();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);
