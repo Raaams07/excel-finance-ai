@@ -79,11 +79,18 @@ let mentorPendingGstProposal = null; // { workbookKey, sheetNames, comparisonSum
 const mentorGstHandledThisSession = new Set(); // "gstr2aSheetName::booksSheetName" — accepted or dismissed
 
 // Top Issues state for the post-generation confirmation card — kept at
-// module scope (not just inside the accept handler) so the "Show all"
-// toggle and each issue's click handler can re-render/act without needing
-// to re-run the whole accept flow.
+// module scope (not just inside the accept handler) so the search box and
+// each issue's click handler can re-render/act without needing to re-run
+// the whole accept flow.
 let mentorGstTopIssues = []; // ranked list from the most recent generate/regenerate
-let mentorGstTopIssuesShowAll = false;
+// Grouped by category and shown in full, no cap -- an earlier flat "top 5,
+// then Show all" collapse existed because mixing every category together
+// in one list was overwhelming; grouping by category already solves that
+// (each section is its own short, homogeneous list), so re-adding a cap
+// per section would just recreate a smaller version of the same problem.
+// If a real file ever produces an unusually large single category, that's
+// exactly what the search box below is for.
+let mentorGstTopIssuesSearchTerm = "";
 let mentorGstConfirmationPreamble = ""; // the "Reconciliation complete..." line + preservation note, rendered above the list
 // Set when clicking a Top Issue fails to navigate (sheet renamed/deleted, a
 // stale row reference, or any other Excel API error) — previously these
@@ -451,7 +458,7 @@ async function mentorShowPersistentGstSummary(context, proposal, regeneratePropo
   }
 
   mentorGstTopIssues = readBack.topIssues;
-  mentorGstTopIssuesShowAll = false;
+  mentorGstTopIssuesSearchTerm = ""; // a stale search from a previous run's data would be confusing
   mentorGstConfirmationPreamble =
     "On file — <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + readBack.topIssues.length + "</span> item(s) currently flagged across the generated 'GST - ...' sheets" +
     " (Priority 1 threshold: RCM/Ineligible ITC items ≥ <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstFormatAmount(readBack.materialityThreshold) + "</span>).";
@@ -603,9 +610,28 @@ async function mentorGstOnSelectionChanged(event) {
   }
 }
 
+// The search box is a STABLE element living OUTSIDE mentor-gst-
+// reconciliation-prompt (see taskpane.html's own comment) so it never gets
+// destroyed/recreated by that container's innerHTML replacement — which
+// would otherwise drop keyboard focus on every keystroke. Every function
+// that puts a DIFFERENT state into that container (the proposal card, the
+// hidden/empty state, the "Generating…" message) must explicitly hide it;
+// only mentorRenderGstTopIssuesList() ever shows it, and only when there's
+// at least one issue to search through.
+function mentorSetGstTopIssuesSearchBoxVisible(visible) {
+  const searchBox = document.getElementById("mentor-gst-top-issues-search-box");
+  if (searchBox) searchBox.style.display = visible ? "block" : "none";
+}
+
+window.mentorGstOnTopIssuesSearchInput = function (value) {
+  mentorGstTopIssuesSearchTerm = value;
+  mentorRenderGstTopIssuesList();
+};
+
 function mentorShowGstProposalCard(proposal) {
   const container = document.getElementById("mentor-gst-reconciliation-prompt");
   if (!container) return;
+  mentorSetGstTopIssuesSearchBoxVisible(false);
 
   const accent = "#e08e0b"; // distinct from both the P&L-suggestion blue and the sheet-memory purple
   const verb = proposal.alreadyGenerated ? "Re-ran" : "Ran";
@@ -632,6 +658,7 @@ function mentorShowGstProposalCard(proposal) {
 }
 
 function mentorHideGstProposalCard() {
+  mentorSetGstTopIssuesSearchBoxVisible(false);
   const container = document.getElementById("mentor-gst-reconciliation-prompt");
   if (container) {
     container.style.display = "none";
@@ -639,7 +666,17 @@ function mentorHideGstProposalCard() {
   }
 }
 
-const MENTOR_GST_TOP_ISSUES_HEADLINE_COUNT = 5;
+// Fixed order for Top Issues sections -- mirrors gst-report-writer.js's own
+// GST_REPORT_SHEET_NAMES generation order, so the sidebar's category order
+// matches the order the underlying sheets themselves appear in, rather
+// than inventing a separate ordering convention. "Possible Duplicate
+// Invoices" sits right after "Duplicate Invoices" since they're the
+// confirmed/possible split of the same underlying sheet
+// (appendReportSectionWithReview's two sections on "GST - Duplicate
+// Invoices"). A category not in this list (shouldn't happen -- every
+// category string is defined in gst-report-writer.js) is appended at the
+// end rather than silently dropped.
+const MENTOR_GST_CATEGORY_ORDER = ["Extra in Books", "Extra in 2A", "Possible Match", "Mismatch", "Wrong Head", "RCM", "Ineligible ITC", "Duplicate Invoices", "Possible Duplicate Invoices", "Rate Mismatch"];
 
 function mentorGstFormatAmount(amount) {
   return "₹" + Math.round(Math.abs(amount)).toLocaleString("en-IN");
@@ -657,6 +694,51 @@ function mentorGstFormatAmountWithBreakdown(issue) {
   if (!issue.breakdown || issue.breakdown.length < 2) return total;
   const parts = issue.breakdown.map((b) => b.label + " " + mentorGstFormatAmount(b.amount)).join(" + ");
   return total + " (" + parts + ")";
+}
+
+// Matches against the same text a reviewer actually SEES for this item —
+// its formatted amount (with breakdown, so "111510" matches a component
+// inside a combined "₹2,23,020 (CGST ₹1,11,510 + SGST ₹1,11,510)" figure
+// too), its raw unformatted amount, its reason text (which is where a
+// vendor/GSTIN name lives for most categories -- see gst-report-writer.js's
+// topIssueFrom*Row functions), and its sheet name. No separate "vendor"
+// field exists on an issue, so this deliberately doesn't invent one.
+// searchTerm: raw, un-normalized user input -- normalized here, not by the
+// caller, so this function's own case-insensitivity doesn't depend on
+// every call site remembering to pre-normalize first.
+function mentorGstIssueMatchesSearch(issue, searchTerm) {
+  const normalizedSearchTerm = (searchTerm || "").trim().toLowerCase();
+  if (!normalizedSearchTerm) return true;
+  const haystack = (mentorGstFormatAmountWithBreakdown(issue) + " " + issue.amount + " " + issue.reason + " " + issue.sheetName).toLowerCase();
+  return haystack.includes(normalizedSearchTerm);
+}
+
+// topIssues: the flat mentorGstTopIssues array, UNTOUCHED -- this never
+// reorders or mutates it, only reads from it, since mentorGstSelectIssue()
+// looks items up by their original index into that exact array. searchTerm:
+// raw user input from the search box, normalized here.
+//
+// -> [{ category, items: [{ ...issue, originalIndex }, ...] }, ...] --
+// only categories with at least one matching item, in
+// MENTOR_GST_CATEGORY_ORDER, each category's own items sorted by amount
+// descending. No per-category cap -- see mentorGstTopIssuesSearchTerm's
+// own declaration for why.
+function groupTopIssuesByCategory(topIssues, searchTerm) {
+  const byCategory = new Map();
+
+  topIssues.forEach((issue, originalIndex) => {
+    if (!mentorGstIssueMatchesSearch(issue, searchTerm)) return;
+    if (!byCategory.has(issue.category)) byCategory.set(issue.category, []);
+    byCategory.get(issue.category).push(Object.assign({}, issue, { originalIndex }));
+  });
+
+  const orderedCategories = MENTOR_GST_CATEGORY_ORDER.filter((c) => byCategory.has(c));
+  const extraCategories = [...byCategory.keys()].filter((c) => MENTOR_GST_CATEGORY_ORDER.indexOf(c) === -1);
+
+  return orderedCategories.concat(extraCategories).map((category) => ({
+    category,
+    items: byCategory.get(category).sort((a, b) => b.amount - a.amount),
+  }));
 }
 
 // TIER labels shown once as a small legend, not repeated per row — keeps
@@ -724,6 +806,7 @@ function mentorRenderGstTopIssuesList() {
   const banner = mentorRenderGstRegenerateBannerHtml();
 
   if (mentorGstTopIssues.length === 0) {
+    mentorSetGstTopIssuesSearchBoxVisible(false);
     container.innerHTML =
       "<div style=\"font-family:'Inter','Segoe UI',sans-serif;background:#FFFFFF;border:1px solid var(--line);border-left:4px solid var(--green);padding:8px 10px;border-radius:6px;font-size:11px;color:var(--ink-soft);\">" +
       banner +
@@ -735,7 +818,8 @@ function mentorRenderGstTopIssuesList() {
     return;
   }
 
-  const visibleCount = mentorGstTopIssuesShowAll ? mentorGstTopIssues.length : Math.min(MENTOR_GST_TOP_ISSUES_HEADLINE_COUNT, mentorGstTopIssues.length);
+  mentorSetGstTopIssuesSearchBoxVisible(true);
+  const grouped = groupTopIssuesByCategory(mentorGstTopIssues, mentorGstTopIssuesSearchTerm);
 
   let html = "<div style=\"font-family:'Inter','Segoe UI',sans-serif;background:#FFFFFF;border:1px solid var(--line);border-left:4px solid var(--green);padding:8px 10px;border-radius:6px;font-size:11px;color:var(--ink-soft);\">";
   html += banner;
@@ -746,21 +830,25 @@ function mentorRenderGstTopIssuesList() {
       "</div>";
   }
   html += mentorGstConfirmationPreamble + "<br/>"; // trusted HTML — see the note at the other mentorGstConfirmationPreamble render site above
-  html += "<div class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--ink-soft);margin-top:8px;\">Top issues (highest priority, then largest rupee amount, first)</div>";
-  html += "<ol style='margin:6px 0 6px 0;padding-left:16px;'>";
-  for (let i = 0; i < visibleCount; i++) {
-    const issue = mentorGstTopIssues[i];
-    html +=
-      "<li style=\"margin-bottom:4px;cursor:pointer;color:var(--ink);font-family:'Inter','Segoe UI',sans-serif;\" onclick='mentorGstSelectIssue(" + i + ")' title='" + mentorGstEscapeHtml(MENTOR_GST_TIER_LABEL[issue.tier] + " — click to select this row on \"" + issue.sheetName + "\"") + "'>" +
-      "<strong class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstEscapeHtml(mentorGstFormatAmountWithBreakdown(issue)) + "</strong> — " + mentorGstEscapeHtml(issue.reason) +
-      " <span class='mentor-mono' style=\"color:var(--ink-soft);font-family:'JetBrains Mono','Consolas',monospace;\">(" + mentorGstEscapeHtml(issue.sheetName) + ")</span></li>";
+
+  if (grouped.length === 0) {
+    // A search term is active but matches nothing -- say so, don't just
+    // render an empty list with no explanation of where everything went.
+    html += "<div style='margin-top:8px;'>No issues match \"" + mentorGstEscapeHtml(mentorGstTopIssuesSearchTerm) + "\".</div>";
+  } else {
+    grouped.forEach((group, groupIndex) => {
+      html += "<div class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--ink-soft);margin-top:" + (groupIndex === 0 ? "8" : "10") + "px;\">" + mentorGstEscapeHtml(group.category) + " (" + group.items.length + ")</div>";
+      html += "<ol style='margin:6px 0 6px 0;padding-left:16px;'>";
+      group.items.forEach((issue) => {
+        html +=
+          "<li style=\"margin-bottom:4px;cursor:pointer;color:var(--ink);font-family:'Inter','Segoe UI',sans-serif;\" onclick='mentorGstSelectIssue(" + issue.originalIndex + ")' title='" + mentorGstEscapeHtml(MENTOR_GST_TIER_LABEL[issue.tier] + " — click to select this row on \"" + issue.sheetName + "\"") + "'>" +
+          "<strong class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstEscapeHtml(mentorGstFormatAmountWithBreakdown(issue)) + "</strong> — " + mentorGstEscapeHtml(issue.reason) +
+          " <span class='mentor-mono' style=\"color:var(--ink-soft);font-family:'JetBrains Mono','Consolas',monospace;\">(" + mentorGstEscapeHtml(issue.sheetName) + ")</span></li>";
+      });
+      html += "</ol>";
+    });
   }
-  html += "</ol>";
-  if (mentorGstTopIssues.length > MENTOR_GST_TOP_ISSUES_HEADLINE_COUNT) {
-    html += mentorGstTopIssuesShowAll
-      ? "<a href='#' onclick='mentorGstToggleShowAllIssues(); return false;' style=\"font-family:'Inter','Segoe UI',sans-serif;color:#0B72B9;font-size:11px;\">Show top " + MENTOR_GST_TOP_ISSUES_HEADLINE_COUNT + " only</a>"
-      : "<a href='#' onclick='mentorGstToggleShowAllIssues(); return false;' style=\"font-family:'Inter','Segoe UI',sans-serif;color:#0B72B9;font-size:11px;\">Show all " + mentorGstTopIssues.length + "</a>";
-  }
+
   html += mentorRenderIneligibleItcSuggestionSectionHtml();
   html += "</div>";
 
@@ -818,11 +906,6 @@ window.mentorGstFetchIneligibleItcVendorSuggestions = async function () {
   mentorRenderGstTopIssuesList();
 };
 
-window.mentorGstToggleShowAllIssues = function () {
-  mentorGstTopIssuesShowAll = !mentorGstTopIssuesShowAll;
-  mentorRenderGstTopIssuesList();
-};
-
 // Switches to the issue's sheet and selects the exact row(s) it landed on
 // (see attachTopIssueCandidates() in gst-report-writer.js for how rowIndex/
 // rowSpan are computed) — entire row, not just column A, so it's obvious
@@ -862,6 +945,7 @@ window.mentorAcceptGstReconciliation = async function () {
   mentorGstHandledThisSession.add(proposal.key);
 
   const actionVerb = proposal.alreadyGenerated ? "Regenerating" : "Generating";
+  mentorSetGstTopIssuesSearchBoxVisible(false);
   const container = document.getElementById("mentor-gst-reconciliation-prompt");
   if (container) container.innerHTML = "<div style=\"font-family:'Inter','Segoe UI',sans-serif;color:var(--ink-soft);font-size:11px;padding:6px 0;\">" + actionVerb + " the review sheets…</div>";
 
@@ -920,7 +1004,7 @@ window.mentorAcceptGstReconciliation = async function () {
         : "";
 
     mentorGstTopIssues = topIssues;
-    mentorGstTopIssuesShowAll = false; // always start collapsed to the headline top-5 on a fresh (re)generation
+    mentorGstTopIssuesSearchTerm = ""; // a stale search from a previous run's data would be confusing
     mentorGstConfirmationPreamble =
       "Reconciliation complete — <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + proposal.unresolvedItemCount + "</span> item(s) flagged across " + proposal.categoriesWithFindings + " categories" +
       " (Priority 1 threshold: RCM/Ineligible ITC items ≥ <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstFormatAmount(materialityThreshold) + "</span>)." + preservationLine;
@@ -961,5 +1045,10 @@ if (typeof module !== "undefined" && module.exports) {
   // UI (scripts/validate-real-files.js) — it's pure/synchronous (no Excel
   // calls of its own), so it's safe to call directly once its two sheet
   // inputs are already resolved.
-  module.exports = { mentorGstReconciliationInit, mentorScanForGstReconciliation, mentorComputeGstReconciliation };
+  //
+  // groupTopIssuesByCategory/mentorGstIssueMatchesSearch are exported for
+  // unit testing (mentor-gst-reconciliation-ui-test.js) — pure functions,
+  // no DOM/Excel dependency of their own, the same "no Excel dependency"
+  // convention as mentorComputeGstReconciliation.
+  module.exports = { mentorGstReconciliationInit, mentorScanForGstReconciliation, mentorComputeGstReconciliation, groupTopIssuesByCategory, mentorGstIssueMatchesSearch, MENTOR_GST_CATEGORY_ORDER };
 }
