@@ -36,7 +36,14 @@
 
 global.window = { localStorage: { getItem: () => null, setItem: () => {} } };
 
-const { groupTopIssuesByCategory, mentorGstIssueMatchesSearch, MENTOR_GST_CATEGORY_ORDER } = require("./mentor-gst-reconciliation-ui.js");
+const {
+  groupTopIssuesByCategory,
+  mentorGstIssueMatchesSearch,
+  MENTOR_GST_CATEGORY_ORDER,
+  mentorGstIsCategoryExpanded,
+  mentorGstBuildExportHtml,
+  mentorGstBuildExportFilename,
+} = require("./mentor-gst-reconciliation-ui.js");
 
 let failures = 0;
 function assert(condition, description) {
@@ -129,11 +136,84 @@ function runSearchMatching() {
   console.log("");
 }
 
+function runCategoryExpansion() {
+  console.log("-- Category expansion: manual toggle state, overridden by an active search --\n");
+
+  const expanded = new Set(["RCM"]);
+  assert(mentorGstIsCategoryExpanded("RCM", expanded, false) === true, "a category the user manually expanded stays expanded with no active search");
+  assert(mentorGstIsCategoryExpanded("Mismatch", expanded, false) === false, "a category not in the manual set stays collapsed with no active search (collapsed by default)");
+  assert(mentorGstIsCategoryExpanded("Mismatch", expanded, true) === true, "an active search force-expands a category even if the user never manually opened it");
+  assert(mentorGstIsCategoryExpanded("RCM", new Set(), true) === true, "an active search keeps a category expanded even with an empty manual set");
+  assert(mentorGstIsCategoryExpanded("Mismatch", new Set(), false) === false, "no active search and nothing manually expanded stays collapsed");
+
+  console.log("");
+}
+
+function runExportFilenameBuilder() {
+  console.log("-- Export filename: sanitized workbook name + date/time, safe for a real filesystem --\n");
+
+  const generatedAt = new Date(2026, 7, 21, 14, 5); // 21 Aug 2026, 14:05 local
+  const filename = mentorGstBuildExportFilename("GST_Reco_Sheeet_up_to_Dec.xlsx", generatedAt);
+  assert(filename.startsWith("MENTOR-GST-Review-"), "filename starts with the MENTOR-GST-Review- prefix");
+  assert(filename.indexOf(".xlsx") === -1, "the source workbook's own .xlsx extension is stripped, not carried into the .html filename");
+  assert(filename.endsWith(".html"), "filename ends in .html");
+  assert(filename.indexOf("2026-08-21") !== -1, "filename contains the generation date in YYYY-MM-DD form");
+  assert(filename.indexOf("1405") !== -1, "filename contains the generation time");
+  assert(!/[^a-zA-Z0-9-_.]/.test(filename), "filename contains only characters safe on both Windows and Mac filesystems");
+
+  const messyName = mentorGstBuildExportFilename("Client's Books (Final)!.xlsx", generatedAt);
+  assert(!/['"()!]/.test(messyName), "punctuation from a messy workbook name is stripped, not carried into the filename");
+
+  const emptyName = mentorGstBuildExportFilename("", generatedAt);
+  assert(emptyName.indexOf("workbook") !== -1, "an empty/missing workbook name falls back to a generic 'workbook' label instead of producing a broken filename");
+
+  console.log("");
+}
+
+function runExportHtmlBuilder() {
+  console.log("-- Export HTML: self-contained, unfiltered, static (non-interactive) document --\n");
+
+  const topIssues = [
+    makeIssue({ category: "RCM", amount: 9000, reason: "RCM big item", sheetName: "Books" }),
+    makeIssue({ category: "Wrong Head", amount: 500, reason: "Wrong Head small item", sheetName: "2A" }),
+  ];
+  const generatedAt = new Date(2026, 7, 21, 14, 5);
+  const html = mentorGstBuildExportHtml(topIssues, "GST_Reco_Sheeet_up_to_Dec.xlsx", generatedAt);
+
+  assert(html.startsWith("<!doctype html>"), "produces a complete standalone HTML document, not a fragment");
+  assert(html.indexOf("GST_Reco_Sheeet_up_to_Dec.xlsx") !== -1, "the workbook name appears in the document");
+  assert(html.indexOf("21 August 2026") !== -1, "the generation date appears in the document, spelled out (not an ambiguous DD/MM numeric date)");
+  assert(html.indexOf("RCM") !== -1 && html.indexOf("Wrong Head") !== -1, "both category headings appear");
+  assert(html.indexOf("RCM big item") !== -1 && html.indexOf("Wrong Head small item") !== -1, "both item reasons appear");
+  assert(html.indexOf("<style>") !== -1, "the document carries its own inline <style> block");
+  assert(html.indexOf("fonts.googleapis.com") === -1, "no external Google Fonts CDN reference -- the exported file must render correctly fully offline");
+  assert(html.indexOf("onclick='mentorGstSelectIssue") === -1 && html.indexOf('onclick="mentorGstSelectIssue') === -1, "no click-to-navigate handlers -- this is a frozen static snapshot, not a live view into the workbook");
+  assert(/point-in-time snapshot/i.test(html), "carries a disclaimer that this is a point-in-time snapshot, not a filed/confirmed record");
+  assert(html.indexOf("window.print()") !== -1, "includes a print-to-PDF trigger");
+
+  // Search-state independence: building the export from the SAME topIssues
+  // must always include every item, regardless of whatever search term the
+  // live sidebar currently has typed in -- the export function itself never
+  // even receives a search term parameter, which is the guarantee.
+  const manyItems = [];
+  for (let i = 0; i < 5; i++) manyItems.push(makeIssue({ category: "Duplicate Invoices", amount: i * 100, reason: "Duplicate item " + i }));
+  const fullHtml = mentorGstBuildExportHtml(manyItems, "Books.xlsx", generatedAt);
+  for (let i = 0; i < 5; i++) assert(fullHtml.indexOf("Duplicate item " + i) !== -1, "export includes item " + i + " even though no search/filter was ever applied to it");
+
+  const emptyHtml = mentorGstBuildExportHtml([], "Books.xlsx", generatedAt);
+  assert(/no issues were found/i.test(emptyHtml), "an empty issue list produces a document that says so, rather than an empty/broken-looking report");
+
+  console.log("");
+}
+
 function run() {
   runGroupingAndOrder();
   runNoCap();
   runOriginalIndexPreserved();
   runSearchMatching();
+  runCategoryExpansion();
+  runExportFilenameBuilder();
+  runExportHtmlBuilder();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

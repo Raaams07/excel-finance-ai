@@ -83,13 +83,16 @@ const mentorGstHandledThisSession = new Set(); // "gstr2aSheetName::booksSheetNa
 // each issue's click handler can re-render/act without needing to re-run
 // the whole accept flow.
 let mentorGstTopIssues = []; // ranked list from the most recent generate/regenerate
-// Grouped by category and shown in full, no cap -- an earlier flat "top 5,
-// then Show all" collapse existed because mixing every category together
-// in one list was overwhelming; grouping by category already solves that
-// (each section is its own short, homogeneous list), so re-adding a cap
-// per section would just recreate a smaller version of the same problem.
-// If a real file ever produces an unusually large single category, that's
-// exactly what the search box below is for.
+// Grouped by category, no CAP on how many items a category can hold (an
+// earlier flat "top 5, then Show all" collapse existed because mixing
+// every category together in one list was overwhelming; grouping already
+// solves that). But a real file can still put 400+ items in one category
+// -- showing all of them expanded by default recreates the same scrolling
+// problem one level down, so each category collapses to just its own
+// "Name (count)" header by default; mentorGstExpandedCategories tracks
+// which ones the user has manually opened. Reset on every fresh
+// generate/regenerate, same lifecycle as the search term below.
+let mentorGstExpandedCategories = new Set();
 let mentorGstTopIssuesSearchTerm = "";
 let mentorGstConfirmationPreamble = ""; // the "Reconciliation complete..." line + preservation note, rendered above the list
 // Set when clicking a Top Issue fails to navigate (sheet renamed/deleted, a
@@ -459,6 +462,7 @@ async function mentorShowPersistentGstSummary(context, proposal, regeneratePropo
 
   mentorGstTopIssues = readBack.topIssues;
   mentorGstTopIssuesSearchTerm = ""; // a stale search from a previous run's data would be confusing
+  mentorGstExpandedCategories = new Set(); // start fully collapsed on a fresh dataset
   mentorGstConfirmationPreamble =
     "On file — <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + readBack.topIssues.length + "</span> item(s) currently flagged across the generated 'GST - ...' sheets" +
     " (Priority 1 threshold: RCM/Ineligible ITC items ≥ <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstFormatAmount(readBack.materialityThreshold) + "</span>).";
@@ -741,6 +745,27 @@ function groupTopIssuesByCategory(topIssues, searchTerm) {
   }));
 }
 
+// Search overrides manual collapse state: groupTopIssuesByCategory()
+// already drops any category with zero matches when a search term is
+// active, so every category that's still present in a search's results
+// has at least one match by construction -- forcing it open is what makes
+// the search box actually useful for finding something inside a large
+// collapsed category, instead of the user having to separately click to
+// expand a section just to see whether their match is inside it. Clearing
+// the search reverts to whatever the user had manually toggled.
+function mentorGstIsCategoryExpanded(category, expandedCategories, hasActiveSearch) {
+  return hasActiveSearch || expandedCategories.has(category);
+}
+
+window.mentorGstToggleCategorySection = function (category) {
+  if (mentorGstExpandedCategories.has(category)) {
+    mentorGstExpandedCategories.delete(category);
+  } else {
+    mentorGstExpandedCategories.add(category);
+  }
+  mentorRenderGstTopIssuesList();
+};
+
 // TIER labels shown once as a small legend, not repeated per row — keeps
 // each list entry to one line (amount + reason) as asked, while still
 // making the ranking legible instead of just an unexplained order.
@@ -776,6 +801,155 @@ function mentorRenderIneligibleItcSuggestionSectionHtml() {
   html += "</div>";
   return html;
 }
+
+const MENTOR_GST_EXPORT_MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+function mentorGstPad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+// Human-readable timestamp shown INSIDE the exported document's header --
+// deliberately spelled-out (not a locale-dependent DD/MM vs MM/DD numeric
+// format) so a reader can't misread which is the day and which the month.
+function mentorGstFormatExportDateTime(generatedAt) {
+  return (
+    generatedAt.getDate() + " " + MENTOR_GST_EXPORT_MONTH_NAMES[generatedAt.getMonth()] + " " + generatedAt.getFullYear() +
+    ", " + mentorGstPad2(generatedAt.getHours()) + ":" + mentorGstPad2(generatedAt.getMinutes()) + " (local time)"
+  );
+}
+
+// Sanitizes the workbook name (which can contain spaces, and in principle
+// almost any character a user typed into "Save As") down to characters
+// safe in a filename on both Windows and Excel-for-Mac. Falls back to a
+// generic name rather than producing an empty/invalid filename if the
+// workbook name sanitizes down to nothing (e.g. a name that's all emoji).
+function mentorGstBuildExportFilename(workbookName, generatedAt) {
+  const withoutExtension = String(workbookName || "").replace(/\.[a-zA-Z0-9]+$/, "");
+  const safeName = withoutExtension.replace(/[^a-zA-Z0-9-_ ]+/g, "").trim().replace(/\s+/g, "-") || "workbook";
+  const datePart = generatedAt.getFullYear() + "-" + mentorGstPad2(generatedAt.getMonth() + 1) + "-" + mentorGstPad2(generatedAt.getDate());
+  const timePart = mentorGstPad2(generatedAt.getHours()) + mentorGstPad2(generatedAt.getMinutes());
+  return "MENTOR-GST-Review-" + safeName + "-" + datePart + "-" + timePart + ".html";
+}
+
+// Builds a complete, self-contained HTML document (not a fragment) -- the
+// exported file is meant to be opened standalone, offline, possibly years
+// later, so it deliberately does NOT depend on the Google Fonts CDN this
+// task pane itself loads (taskpane.html's Space Grotesk/JetBrains
+// Mono/Inter <link> tags): a downloaded file opened via file:// or emailed
+// elsewhere should not silently fall back to mismatched fonts because a
+// network font request failed. System font stacks only.
+//
+// Always built from the FULL, unfiltered issue list (groupTopIssuesByCategory
+// called here with an empty search term) regardless of whatever search the
+// user currently has typed into the sidebar -- a compliance document that
+// silently dropped items because of a leftover search box filter would be
+// actively dangerous. Every item is static text, no onclick/navigation --
+// this is a frozen point-in-time snapshot, not a live view into the workbook.
+function mentorGstBuildExportHtml(topIssues, workbookName, generatedAt) {
+  const grouped = groupTopIssuesByCategory(topIssues, "");
+  const totalItems = topIssues.length;
+  const generatedLabel = mentorGstFormatExportDateTime(generatedAt);
+  const safeWorkbookName = mentorGstEscapeHtml(workbookName || "(unnamed workbook)");
+
+  let sectionsHtml = "";
+  if (grouped.length === 0) {
+    sectionsHtml = "<p class=\"empty-note\">No issues were found — every vendor matched and no line items were flagged.</p>";
+  } else {
+    grouped.forEach((group) => {
+      sectionsHtml += "<section class=\"category\">";
+      sectionsHtml += "<h2>" + mentorGstEscapeHtml(group.category) + " <span class=\"count\">(" + group.items.length + ")</span></h2>";
+      sectionsHtml += "<table><thead><tr><th>Amount</th><th>Details</th><th>Sheet</th></tr></thead><tbody>";
+      group.items.forEach((issue) => {
+        sectionsHtml +=
+          "<tr><td class=\"amount\">" + mentorGstEscapeHtml(mentorGstFormatAmountWithBreakdown(issue)) + "</td>" +
+          "<td>" + mentorGstEscapeHtml(issue.reason) + "</td>" +
+          "<td class=\"sheet\">" + mentorGstEscapeHtml(issue.sheetName) + "</td></tr>";
+      });
+      sectionsHtml += "</tbody></table></section>";
+    });
+  }
+
+  return (
+    "<!doctype html><html><head><meta charset=\"UTF-8\">" +
+    "<title>MENTOR GST Review — " + safeWorkbookName + "</title>" +
+    "<style>" +
+    "body{font-family:-apple-system,'Segoe UI',Arial,sans-serif;color:#1B1B18;background:#F7F5F0;margin:0;padding:32px;}" +
+    ".sheet{max-width:800px;margin:0 auto;background:#FFFFFF;border:1px solid #DEDAD0;border-radius:6px;padding:32px;}" +
+    "h1{font-size:20px;margin:0 0 4px 0;}" +
+    ".meta{color:#5B584F;font-size:12px;margin:0 0 4px 0;}" +
+    ".disclaimer-top{font-size:11px;color:#5B584F;border-bottom:1px solid #DEDAD0;padding-bottom:16px;margin-bottom:16px;}" +
+    ".summary{font-size:13px;margin-bottom:20px;}" +
+    "h2{font-size:14px;border-bottom:1px solid #DEDAD0;padding-bottom:4px;margin-top:28px;}" +
+    ".count{color:#5B584F;font-weight:normal;}" +
+    "table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px;}" +
+    "th{text-align:left;color:#5B584F;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;padding:4px 6px;border-bottom:1px solid #DEDAD0;}" +
+    "td{padding:6px;border-bottom:1px solid #EFEDE7;vertical-align:top;}" +
+    "td.amount{font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600;}" +
+    "td.sheet{color:#5B584F;white-space:nowrap;}" +
+    ".empty-note{color:#5B584F;font-size:13px;}" +
+    ".footer{margin-top:32px;padding-top:16px;border-top:1px solid #DEDAD0;font-size:11px;color:#5B584F;}" +
+    ".print-btn{font-family:-apple-system,'Segoe UI',Arial,sans-serif;padding:6px 14px;background:#1F4D3A;color:#FFFFFF;border:none;border-radius:4px;cursor:pointer;font-size:12px;margin-top:16px;}" +
+    "@media print{.no-print{display:none;}body{background:#FFFFFF;padding:0;}.sheet{border:none;padding:0;}}" +
+    "</style></head><body>" +
+    "<div class=\"sheet\">" +
+    "<h1>GST Reconciliation Review</h1>" +
+    "<p class=\"meta\">Workbook: " + safeWorkbookName + "</p>" +
+    "<p class=\"meta\">Generated: " + generatedLabel + "</p>" +
+    "<p class=\"disclaimer-top\">This is a point-in-time snapshot of MENTOR's proposed findings, frozen for review and documentation purposes. It is not a filed return, an accepted determination, or a live view of the workbook — regenerate from the live workbook for current data.</p>" +
+    "<p class=\"summary\">" + totalItems + " total item" + (totalItems === 1 ? "" : "s") + " across " + grouped.length + " categor" + (grouped.length === 1 ? "y" : "ies") + ".</p>" +
+    "<button class=\"print-btn no-print\" onclick=\"window.print()\">Print / Save as PDF</button>" +
+    sectionsHtml +
+    "<div class=\"footer\">Generated by MENTOR. Every figure above is MENTOR's proposed finding as of the generation timestamp — review and confirm before relying on it for filing or compliance decisions.</div>" +
+    "</div></body></html>"
+  );
+}
+
+// DOM-dependent (Blob + temporary <a download> + object URL) -- not
+// unit-testable in plain Node, mirrors the standard browser download-
+// trigger pattern. Not verifiable without live Excel/WebView2 -- see
+// mentorGstExportFindings below.
+function mentorGstDownloadExportHtml(htmlString, filename) {
+  const blob = new Blob([htmlString], { type: "text/html" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function mentorRenderGstExportButtonHtml() {
+  return (
+    "<div style=\"font-family:'Inter','Segoe UI',sans-serif;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);\">" +
+    "<button onclick='mentorGstExportFindings()' style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;padding:3px 10px;background:var(--ink-soft);color:var(--paper);border:none;border-radius:4px;cursor:pointer;font-size:11px;\">Export findings (dated report)</button>" +
+    "</div>"
+  );
+}
+
+// Excel-dependent only for the workbook's own name (Excel.run is the only
+// way to read that); the actual document build (mentorGstBuildExportHtml)
+// is pure and already covered by its own tests. Not verifiable end-to-end
+// without live Excel/WebView2 -- same caveat as every other download-
+// triggering path in this file.
+window.mentorGstExportFindings = async function () {
+  try {
+    let workbookName = "workbook";
+    await Excel.run(async (context) => {
+      context.workbook.load("name");
+      await context.sync();
+      workbookName = context.workbook.name;
+    });
+
+    const generatedAt = new Date();
+    const html = mentorGstBuildExportHtml(mentorGstTopIssues, workbookName, generatedAt);
+    const filename = mentorGstBuildExportFilename(workbookName, generatedAt);
+    mentorGstDownloadExportHtml(html, filename);
+  } catch (error) {
+    console.error("MENTOR export findings failed:", error);
+  }
+};
 
 // Shown INSIDE the persistent summary card, above the Top Issues list,
 // only when mentorPendingGstProposal is set for an ALREADY-generated
@@ -813,6 +987,7 @@ function mentorRenderGstTopIssuesList() {
       mentorGstConfirmationPreamble + // built entirely from our own fixed strings + numeric fields (see the two assignment sites) — never contains sheet names or other user-controlled text, so it's safe to embed the trusted <span class='mentor-mono'> markup it carries
       " No issues found — every vendor matched and no line items were flagged." +
       mentorRenderIneligibleItcSuggestionSectionHtml() +
+      mentorRenderGstExportButtonHtml() +
       "</div>";
     container.style.display = "block";
     return;
@@ -831,25 +1006,36 @@ function mentorRenderGstTopIssuesList() {
   }
   html += mentorGstConfirmationPreamble + "<br/>"; // trusted HTML — see the note at the other mentorGstConfirmationPreamble render site above
 
+  const hasActiveSearch = mentorGstTopIssuesSearchTerm.trim().length > 0;
+
   if (grouped.length === 0) {
     // A search term is active but matches nothing -- say so, don't just
     // render an empty list with no explanation of where everything went.
     html += "<div style='margin-top:8px;'>No issues match \"" + mentorGstEscapeHtml(mentorGstTopIssuesSearchTerm) + "\".</div>";
   } else {
     grouped.forEach((group, groupIndex) => {
-      html += "<div class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--ink-soft);margin-top:" + (groupIndex === 0 ? "8" : "10") + "px;\">" + mentorGstEscapeHtml(group.category) + " (" + group.items.length + ")</div>";
-      html += "<ol style='margin:6px 0 6px 0;padding-left:16px;'>";
-      group.items.forEach((issue) => {
-        html +=
-          "<li style=\"margin-bottom:4px;cursor:pointer;color:var(--ink);font-family:'Inter','Segoe UI',sans-serif;\" onclick='mentorGstSelectIssue(" + issue.originalIndex + ")' title='" + mentorGstEscapeHtml(MENTOR_GST_TIER_LABEL[issue.tier] + " — click to select this row on \"" + issue.sheetName + "\"") + "'>" +
-          "<strong class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstEscapeHtml(mentorGstFormatAmountWithBreakdown(issue)) + "</strong> — " + mentorGstEscapeHtml(issue.reason) +
-          " <span class='mentor-mono' style=\"color:var(--ink-soft);font-family:'JetBrains Mono','Consolas',monospace;\">(" + mentorGstEscapeHtml(issue.sheetName) + ")</span></li>";
-      });
-      html += "</ol>";
+      const isExpanded = mentorGstIsCategoryExpanded(group.category, mentorGstExpandedCategories, hasActiveSearch);
+      const arrow = isExpanded ? "▾" : "▸";
+      html += "<div style='margin-top:" + (groupIndex === 0 ? "8" : "10") + "px;'>";
+      html +=
+        "<a href='#' onclick=\"mentorGstToggleCategorySection('" + group.category + "'); return false;\" class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--ink-soft);text-decoration:underline;cursor:pointer;\">" +
+        arrow + " " + mentorGstEscapeHtml(group.category) + " (" + group.items.length + ")</a>";
+      html += "</div>";
+      if (isExpanded) {
+        html += "<ol style='margin:6px 0 6px 0;padding-left:16px;'>";
+        group.items.forEach((issue) => {
+          html +=
+            "<li style=\"margin-bottom:4px;cursor:pointer;color:var(--ink);font-family:'Inter','Segoe UI',sans-serif;\" onclick='mentorGstSelectIssue(" + issue.originalIndex + ")' title='" + mentorGstEscapeHtml(MENTOR_GST_TIER_LABEL[issue.tier] + " — click to select this row on \"" + issue.sheetName + "\"") + "'>" +
+            "<strong class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstEscapeHtml(mentorGstFormatAmountWithBreakdown(issue)) + "</strong> — " + mentorGstEscapeHtml(issue.reason) +
+            " <span class='mentor-mono' style=\"color:var(--ink-soft);font-family:'JetBrains Mono','Consolas',monospace;\">(" + mentorGstEscapeHtml(issue.sheetName) + ")</span></li>";
+        });
+        html += "</ol>";
+      }
     });
   }
 
   html += mentorRenderIneligibleItcSuggestionSectionHtml();
+  html += mentorRenderGstExportButtonHtml();
   html += "</div>";
 
   container.innerHTML = html;
@@ -1005,6 +1191,7 @@ window.mentorAcceptGstReconciliation = async function () {
 
     mentorGstTopIssues = topIssues;
     mentorGstTopIssuesSearchTerm = ""; // a stale search from a previous run's data would be confusing
+  mentorGstExpandedCategories = new Set(); // start fully collapsed on a fresh dataset
     mentorGstConfirmationPreamble =
       "Reconciliation complete — <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + proposal.unresolvedItemCount + "</span> item(s) flagged across " + proposal.categoriesWithFindings + " categories" +
       " (Priority 1 threshold: RCM/Ineligible ITC items ≥ <span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;\">" + mentorGstFormatAmount(materialityThreshold) + "</span>)." + preservationLine;
@@ -1046,9 +1233,20 @@ if (typeof module !== "undefined" && module.exports) {
   // calls of its own), so it's safe to call directly once its two sheet
   // inputs are already resolved.
   //
-  // groupTopIssuesByCategory/mentorGstIssueMatchesSearch are exported for
+  // groupTopIssuesByCategory/mentorGstIssueMatchesSearch/mentorGstIsCategoryExpanded/
+  // mentorGstBuildExportHtml/mentorGstBuildExportFilename are exported for
   // unit testing (mentor-gst-reconciliation-ui-test.js) — pure functions,
   // no DOM/Excel dependency of their own, the same "no Excel dependency"
   // convention as mentorComputeGstReconciliation.
-  module.exports = { mentorGstReconciliationInit, mentorScanForGstReconciliation, mentorComputeGstReconciliation, groupTopIssuesByCategory, mentorGstIssueMatchesSearch, MENTOR_GST_CATEGORY_ORDER };
+  module.exports = {
+    mentorGstReconciliationInit,
+    mentorScanForGstReconciliation,
+    mentorComputeGstReconciliation,
+    groupTopIssuesByCategory,
+    mentorGstIssueMatchesSearch,
+    MENTOR_GST_CATEGORY_ORDER,
+    mentorGstIsCategoryExpanded,
+    mentorGstBuildExportHtml,
+    mentorGstBuildExportFilename,
+  };
 }
