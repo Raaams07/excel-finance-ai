@@ -149,6 +149,24 @@ function runCategoryExpansion() {
   console.log("");
 }
 
+function runVerificationDisagreementPriority() {
+  console.log("-- Verification Disagreement: first in category order, always expanded, never collapsible --\n");
+
+  assert(MENTOR_GST_CATEGORY_ORDER[0] === "Verification Disagreement", "Verification Disagreement sorts ahead of every business category -- it's a flag about MENTOR's own output, not a client-data finding");
+
+  assert(mentorGstIsCategoryExpanded("Verification Disagreement", new Set(), false) === true, "Verification Disagreement is expanded even with nothing manually toggled and no active search");
+  assert(mentorGstIsCategoryExpanded("Verification Disagreement", new Set(), true) === true, "still expanded with an active search too");
+
+  const topIssues = [
+    makeIssue({ category: "Mismatch", amount: 500 }),
+    makeIssue({ category: "Verification Disagreement", amount: 1, reason: "Independent recheck disagrees on gstr2a.igst for GSTIN X" }),
+  ];
+  const grouped = groupTopIssuesByCategory(topIssues, "");
+  assert(grouped[0].category === "Verification Disagreement", "in the actual grouped output, Verification Disagreement appears first even though its own amount (1) is far smaller than Mismatch's (500) -- category order wins over amount here, by design");
+
+  console.log("");
+}
+
 function runExportFilenameBuilder() {
   console.log("-- Export filename: sanitized workbook name + date/time, safe for a real filesystem --\n");
 
@@ -212,6 +230,7 @@ function run() {
   runOriginalIndexPreserved();
   runSearchMatching();
   runCategoryExpansion();
+  runVerificationDisagreementPriority();
   runExportFilenameBuilder();
   runExportHtmlBuilder();
 

@@ -1,0 +1,185 @@
+/*
+ * finding-verifier-test.js
+ * ---------------------------
+ * Proves finding-verifier.js's independent vendor-reconciliation check:
+ *   1. Against the REAL reconciler's own genuine output, the verifier
+ *      agrees on every vendor — zero false positives. This is the
+ *      important negative case: a verifier that disagrees with correct
+ *      output isn't independent, it's just noisy.
+ *   2. Deliberately corrupting one field of a "proposed" finding (as if
+ *      a bug had produced a wrong number) is caught — the verifier
+ *      recomputes from raw rows, not from the proposed value itself, so
+ *      it has no way to "agree" with a planted error.
+ *   3. A corrupted status (e.g. claiming "matched" when the real totals
+ *      differ beyond tolerance) is caught too.
+ *   4. A GSTIN that exists in the raw sheets but was dropped entirely
+ *      from the proposed comparison output is caught as
+ *      "missing_from_summary" — not silently skipped.
+ *
+ * All data is synthetic/fictional — made-up vendor names and GSTINs
+ * constructed purely to satisfy the legal GSTIN format (see gstin.js),
+ * not sourced from any real company or real file.
+ *
+ * Run with: node src/gst-reconciliation/finding-verifier-test.js
+ */
+
+const { extractSheetSignals } = require("../sheet-classifier/signal-extractor.js");
+const { recognizeGstRole } = require("./gst-role-recognizer.js");
+const { reconcileGstr2aVsBooks } = require("./gstr2a-vs-books-reconciler.js");
+const { verifyVendorReconciliation, independentlyAggregateByGstin, toNumberIndependent, normalizeGstinIndependent } = require("./finding-verifier.js");
+
+let failures = 0;
+function assert(condition, description) {
+  console.log(`${condition ? "PASS" : "FAIL"}  ${description}`);
+  if (!condition) failures++;
+}
+
+const GSTIN_ALPHA = "29AAAPL2356Q1Z8"; // matches exactly
+const GSTIN_BETA = "27AAACT2727Q1ZW"; // real discrepancy
+const GSTIN_GAMMA = "07AABCU9603R1ZP"; // 2A only (missing in Books)
+const GSTIN_DELTA = "33AAAAA0000A1Z9"; // deliberately dropped from the proposed summary in test 4
+
+function buildGstr2aValues() {
+  return [
+    ["GSTIN of Supplier", "Trade/Legal Name", "Invoice Number", "Invoice Date", "Invoice Value", "Taxable Value", "Rate", "Integrated Tax", "Central Tax", "State/UT Tax", "Place of Supply"],
+    [GSTIN_ALPHA, "Vendor Alpha Pvt Ltd", "INV-001", "2026-05-01", 11800, 10000, 18, 0, 900, 900, "Karnataka"],
+    [GSTIN_BETA, "Vendor Beta Enterprises", "INV-002", "2026-05-03", 23600, 20000, 18, 3600, 0, 0, "Maharashtra"],
+    [GSTIN_BETA, "Vendor Beta Enterprises", "INV-003", "2026-05-10", 5900, 5000, 18, 900, 0, 0, "Maharashtra"],
+    [GSTIN_GAMMA, "Vendor Gamma Traders", "INV-004", "2026-05-15", 17700, 15000, 18, 2700, 0, 0, "Delhi"],
+    [GSTIN_DELTA, "Vendor Delta Co", "INV-005", "2026-05-18", 9440, 8000, 18, 0, 720, 720, "Karnataka"],
+  ];
+}
+
+function buildBooksValues() {
+  return [
+    ["Date", "Particulars", "Voucher Number", "GSTIN", "Taxable Value", "IGST", "CGST", "SGST"],
+    ["2026-05-01", "Vendor Alpha Pvt Ltd", "PV-101", GSTIN_ALPHA, 10000, 0, 900, 900],
+    ["2026-05-03", "Vendor Beta Enterprises", "PV-102", GSTIN_BETA, 20000, 3600, 0, 0],
+    ["2026-05-10", "Vendor Beta Enterprises", "PV-103", GSTIN_BETA, 4500, 810, 0, 0], // deliberately understated vs 2A -- a REAL discrepancy
+    ["2026-05-18", "Vendor Delta Co", "PV-104", GSTIN_DELTA, 8000, 0, 720, 720],
+  ];
+}
+
+function buildInputs() {
+  const gstr2aValues = buildGstr2aValues();
+  const booksValues = buildBooksValues();
+  const gstr2aSignals = extractSheetSignals("2A", gstr2aValues);
+  const booksSignals = extractSheetSignals("Books", booksValues);
+  const gstr2aRole = recognizeGstRole(gstr2aSignals, gstr2aValues, gstr2aSignals.headerRowIndex);
+  const booksRole = recognizeGstRole(booksSignals, booksValues, booksSignals.headerRowIndex);
+
+  return {
+    gstr2aInput: { values: gstr2aValues, headerRowIndex: gstr2aSignals.headerRowIndex, columns: gstr2aRole.columns },
+    booksInput: { values: booksValues, headerRowIndex: booksSignals.headerRowIndex, columns: booksRole.columns },
+  };
+}
+
+function runNoFalsePositives() {
+  console.log("-- No false positives: verifier agrees with the REAL reconciler's own genuine output --\n");
+
+  const { gstr2aInput, booksInput } = buildInputs();
+  const summary = reconcileGstr2aVsBooks(gstr2aInput, booksInput);
+  const verification = verifyVendorReconciliation(gstr2aInput, booksInput, summary.vendors);
+
+  assert(verification.totalChecked === summary.vendors.length, "every proposed vendor was checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the reconciler's own correct output");
+  assert(verification.results.every((r) => r.status === "verified"), "every individual result reports 'verified'");
+
+  console.log("");
+}
+
+function runCatchesCorruptedAmount() {
+  console.log("-- Catches a planted amount bug: proposed value doesn't match what raw rows actually sum to --\n");
+
+  const { gstr2aInput, booksInput } = buildInputs();
+  const summary = reconcileGstr2aVsBooks(gstr2aInput, booksInput);
+
+  // Simulate a bug in the ORIGINAL detector: Beta's proposed 2A IGST is
+  // reported as 4600 instead of the real 4500 (3600 + 900 from the two
+  // 2A rows above). The verifier must catch this from raw rows alone --
+  // it is never told what the "real" answer should be.
+  const corrupted = summary.vendors.map((v) => (v.gstin === GSTIN_BETA ? { ...v, gstr2a: { ...v.gstr2a, igst: 4600 } } : v));
+
+  const verification = verifyVendorReconciliation(gstr2aInput, booksInput, corrupted);
+  const betaResult = verification.results.find((r) => r.gstin === GSTIN_BETA);
+
+  assert(betaResult.status === "disagreement", "Beta's corrupted entry is flagged as a disagreement");
+  const igstDisagreement = betaResult.disagreements.find((d) => d.field === "gstr2a.igst");
+  assert(!!igstDisagreement, "the specific field (gstr2a.igst) is identified");
+  assert(igstDisagreement.proposed === 4600 && igstDisagreement.recomputed === 4500, "reports both the wrong proposed value and the correct independently recomputed value");
+
+  const alphaResult = verification.results.find((r) => r.gstin === GSTIN_ALPHA);
+  assert(alphaResult.status === "verified", "an untouched vendor (Alpha) is unaffected by Beta's corruption");
+
+  console.log("");
+}
+
+function runCatchesCorruptedStatus() {
+  console.log("-- Catches a planted status bug: claiming 'matched' when real totals differ beyond tolerance --\n");
+
+  const { gstr2aInput, booksInput } = buildInputs();
+  const summary = reconcileGstr2aVsBooks(gstr2aInput, booksInput);
+
+  const corrupted = summary.vendors.map((v) => (v.gstin === GSTIN_BETA ? { ...v, status: "matched" } : v));
+  const verification = verifyVendorReconciliation(gstr2aInput, booksInput, corrupted);
+  const betaResult = verification.results.find((r) => r.gstin === GSTIN_BETA);
+
+  assert(betaResult.status === "disagreement", "the mislabeled vendor is flagged");
+  const statusDisagreement = betaResult.disagreements.find((d) => d.field === "status");
+  assert(statusDisagreement.proposed === "matched" && statusDisagreement.recomputed === "discrepancy", "reports the wrong proposed status against the correctly recomputed status");
+
+  console.log("");
+}
+
+function runCatchesMissingFromSummary() {
+  console.log("-- Catches a vendor dropped entirely from the proposed summary --\n");
+
+  const { gstr2aInput, booksInput } = buildInputs();
+  const summary = reconcileGstr2aVsBooks(gstr2aInput, booksInput);
+
+  // Simulate a bug that silently dropped Delta from the comparison
+  // output entirely (e.g. an off-by-one in the GSTIN loop) -- Delta is
+  // still genuinely present in both raw sheets.
+  const withDeltaDropped = summary.vendors.filter((v) => v.gstin !== GSTIN_DELTA);
+  const verification = verifyVendorReconciliation(gstr2aInput, booksInput, withDeltaDropped);
+
+  assert(verification.totalChecked === withDeltaDropped.length + 1, "the dropped GSTIN is still checked -- verifier scans raw data independently of what the proposal remembered to include");
+  const deltaResult = verification.results.find((r) => r.gstin === GSTIN_DELTA);
+  assert(!!deltaResult, "Delta appears in the verification results even though it was absent from the proposed summary");
+  assert(deltaResult.status === "disagreement", "a vendor missing from the summary is a disagreement, not silently skipped");
+  assert(deltaResult.disagreements[0].field === "missing_from_summary", "flagged specifically as missing_from_summary, distinct from an amount/status mismatch");
+
+  console.log("");
+}
+
+function runIndependentHelpers() {
+  console.log("-- Independent helpers: own arithmetic, not shared with gstr2a-vs-books-reconciler.js --\n");
+
+  assert(toNumberIndependent("1,000.50") === 1000.5, "toNumberIndependent parses comma-formatted numbers");
+  assert(toNumberIndependent("") === 0, "toNumberIndependent treats blank as zero");
+  assert(normalizeGstinIndependent("  29aaapl2356q1z8 ") === "29AAAPL2356Q1Z8", "normalizeGstinIndependent trims and uppercases");
+
+  const { gstr2aInput } = buildInputs();
+  const totals = independentlyAggregateByGstin(gstr2aInput.values, gstr2aInput.headerRowIndex, gstr2aInput.columns);
+  assert(totals.get(GSTIN_BETA).igst === 4500, "independent aggregation sums Beta's two 2A rows correctly (3600 + 900)");
+  assert(totals.get(GSTIN_BETA).rowCount === 2, "row count reflects the two 2A rows for Beta");
+
+  console.log("");
+}
+
+function run() {
+  runNoFalsePositives();
+  runCatchesCorruptedAmount();
+  runCatchesCorruptedStatus();
+  runCatchesMissingFromSummary();
+  runIndependentHelpers();
+
+  if (failures > 0) {
+    console.log(`${failures} check(s) FAILED.`);
+    process.exitCode = 1;
+  } else {
+    console.log("All finding-verifier checks passed.");
+  }
+}
+
+run();

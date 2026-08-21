@@ -25,6 +25,7 @@ const {
   topIssueFromCrossSheetWrongHeadRow,
   topIssueFromRcmRow,
   topIssueFromIneligibleItcRow,
+  topIssueFromVerificationFlagRow,
   topIssuesFromDuplicateDataRows,
   isDataRow,
   findGstSheetHeaderRowIndex,
@@ -209,6 +210,25 @@ function runTests() {
   assert(singleSection.sectionType === "single" && singleSection.headerRowIndex === 2, "row 3 (single-sheet data) resolves to the single-sheet header at row 2");
   const crossSection = findWrongHeadSectionHeader(wrongHeadSheetValues, 8); // row 8 = the cross-sheet data row
   assert(crossSection.sectionType === "cross" && crossSection.headerRowIndex === 7, "row 8 (cross-sheet data) resolves to the CROSS-sheet header at row 7, not the single-sheet one above it");
+
+  console.log("");
+
+  console.log("-- Verification Flags (finding-verifier.js's independent recheck) --\n");
+
+  // VERIFICATION_FLAGS_HEADERS layout: GSTIN(0), What Disagrees(1), Proposed(2), Recomputed(3)
+  const amountFlagRow = ["27ABCDE1234F1Z5", "2A IGST", 4600, 4500];
+  const amountFlag = topIssueFromVerificationFlagRow(amountFlagRow);
+  assert(amountFlag.amount === 100, "amount is the absolute gap between the proposed and recomputed numeric values (4600 vs 4500)");
+  assert(amountFlag.category === "Verification Disagreement" && amountFlag.tier === 1, "category/tier mark this as the highest-priority kind of item");
+  assert(amountFlag.reason.indexOf("27ABCDE1234F1Z5") !== -1 && amountFlag.reason.indexOf("2A IGST") !== -1, "reason names both the GSTIN and the specific field that disagreed");
+
+  const statusFlagRow = ["27ABCDE1234F1Z5", "Match Status", "matched", "discrepancy"];
+  const statusFlag = topIssueFromVerificationFlagRow(statusFlagRow);
+  assert(statusFlag.amount === 0, "a non-numeric (status) disagreement has no meaningful rupee gap, so amount is 0 -- it still shows up via the always-expanded section, not via amount ranking");
+
+  const missingFlagRow = ["27ABCDE1234F1Z5", "Vendor missing from the proposed summary entirely", "(not present in proposed summary)", "2A tax total ₹1,800, Books tax total ₹1,800"];
+  const missingFlag = topIssueFromVerificationFlagRow(missingFlagRow);
+  assert(missingFlag.amount === 0, "a missing-from-summary row (both sides are text, not numbers) also reports amount 0");
 
   console.log("");
 }

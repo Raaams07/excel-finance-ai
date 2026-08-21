@@ -214,6 +214,21 @@ async function runPass2(label, pass1Result, seededStores) {
   console.log(`  Total tax per 2A:    Rs ${summary.totalTaxPer2A.toLocaleString("en-IN")}`);
   console.log(`  Total tax per Books: Rs ${summary.totalTaxPerBooks.toLocaleString("en-IN")}`);
 
+  // Verification layer (finding-verifier.js) -- an independent,
+  // separately-coded recheck of Step 1's own vendor match/mismatch
+  // output. This should be 0 on every real file: a real disagreement here
+  // means either the reconciler or the verifier itself has a bug, and
+  // either way it needs investigating, not silently ignoring.
+  const vv = proposal.vendorVerification;
+  if (vv.disagreementCount === 0) {
+    console.log(`  Verification: OK -- 0 disagreements across ${vv.totalChecked} vendor(s)`);
+  } else {
+    console.log(`  Verification: ${vv.disagreementCount} DISAGREEMENT(S) across ${vv.totalChecked} vendor(s) -- investigate:`);
+    vv.results
+      .filter((r) => r.status === "disagreement")
+      .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
+  }
+
   if (label === "Basai Steel Traders Apr-Aug") {
     const diff = Math.abs(summary.totalTaxPerBooks - APR_AUG_EXPECTED_BOOKS_TOTAL);
     if (diff < 1) {

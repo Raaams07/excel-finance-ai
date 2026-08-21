@@ -32,6 +32,7 @@ const GST_REPORT_SHEET_NAMES = [
   "GST - Ineligible ITC",
   "GST - Duplicate Invoices",
   "GST - Rate Mismatch",
+  "GST - Verification Flags",
   "GST - Summary",
 ];
 
@@ -587,6 +588,64 @@ async function writeMismatchSheet(context, comparisonSummary, sheetNames) {
     tier: 2,
   }));
   return attachTopIssueCandidates(result, "GST - Mismatch", itemMeta);
+}
+
+/* ============================================================
+   Verification Flags — an independent, deterministic re-check of the
+   vendor match/mismatch above (finding-verifier.js). Normally EMPTY; a
+   row here means MENTOR's own proposed comparison and a separately
+   written recomputation disagree on a fact that should be unambiguous.
+   See finding-verifier.js's docstring for why this is a genuinely
+   separate code path, not a second pass of compareAggregates() itself.
+   ============================================================ */
+
+const VERIFICATION_FLAGS_HEADERS = ["GSTIN", "What Disagrees", "MENTOR's Proposed Value", "Independent Recheck Value"];
+const VERIFICATION_FLAGS_RUPEE_COLUMNS = [2, 3]; // numeric for amount disagreements; a status/missing-vendor row holds text here instead, which Excel just displays as-is under a currency format (see applyRupeeNumberFormat's own comment)
+const VERIFICATION_FLAGS_KEY_COLUMNS = [0, 1]; // GSTIN + which field disagreed
+
+const VERIFICATION_FIELD_LABELS = {
+  status: "Match Status",
+  "gstr2a.taxableValue": "2A Taxable Value",
+  "gstr2a.igst": "2A IGST",
+  "gstr2a.cgst": "2A CGST",
+  "gstr2a.sgst": "2A SGST",
+  "books.taxableValue": "Books Taxable Value",
+  "books.igst": "Books IGST",
+  "books.cgst": "Books CGST",
+  "books.sgst": "Books SGST",
+  missing_from_summary: "Vendor missing from the proposed summary entirely",
+};
+
+// One row per (GSTIN, disagreeing field) — flattened rather than one row
+// per GSTIN, since a genuine bug could disagree on several fields for the
+// same vendor at once and each is independently worth seeing.
+function verificationFlagRows(vendorVerification) {
+  const rows = [];
+  vendorVerification.results.forEach((r) => {
+    if (r.status !== "disagreement") return;
+    r.disagreements.forEach((d) => {
+      if (d.field === "missing_from_summary") {
+        const gstr2aTax = roundTo2(d.recomputed.gstr2a.igst + d.recomputed.gstr2a.cgst + d.recomputed.gstr2a.sgst);
+        const booksTax = roundTo2(d.recomputed.books.igst + d.recomputed.books.cgst + d.recomputed.books.sgst);
+        rows.push([r.gstin, VERIFICATION_FIELD_LABELS.missing_from_summary, "(not present in proposed summary)", "2A tax total ₹" + gstr2aTax + ", Books tax total ₹" + booksTax]);
+      } else {
+        rows.push([r.gstin, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+      }
+    });
+  });
+  return rows;
+}
+
+async function writeVerificationFlagsSheet(context, vendorVerification, sheetNames) {
+  const explanation = [
+    "Independent, deterministic re-check of the GSTIN-level match/mismatch on 'GST - Mismatch' (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using a separately written calculation, not by re-running the same comparison code.",
+    "This sheet should normally be EMPTY. A row here means MENTOR's own proposed reconciliation and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN's presence, a match status) — investigate before trusting either side.",
+    "Not auto-resolved — MENTOR does not decide which side is right.",
+  ];
+  const rows = verificationFlagRows(vendorVerification);
+  const result = await writeReportSheet(context, "GST - Verification Flags", explanation, VERIFICATION_FLAGS_HEADERS, rows, VERIFICATION_FLAGS_KEY_COLUMNS, VERIFICATION_FLAGS_RUPEE_COLUMNS);
+  const itemMeta = rows.map((row, i) => ({ rowSpanStart: i, ...topIssueFromVerificationFlagRow(row) }));
+  return attachTopIssueCandidates(result, "GST - Verification Flags", itemMeta);
 }
 
 /* ============================================================
@@ -1196,6 +1255,7 @@ async function writeGstReconciliationReport(context, data) {
     await writeIneligibleItcSheet(context, data.itcBySource, materialityThreshold),
     await writeDuplicateInvoicesSheet(context, data.dupBySource),
     await writeRateMismatchSheet(context, data.rateMismatchBySource || []),
+    await writeVerificationFlagsSheet(context, data.vendorVerification, data.sheetNames),
   ];
   await writeSummarySheet(context, summary, data.sheetNames, materialityThreshold); // no row-level identity — not part of review-note preservation or Top Issues
   await context.sync();
@@ -1243,6 +1303,7 @@ const GST_EXPLAIN_SHEET_NAMES = new Set([
   "GST - Ineligible ITC",
   "GST - Duplicate Invoices",
   "GST - Rate Mismatch",
+  "GST - Verification Flags",
 ]);
 
 function explainVendorRow(row) {
@@ -1330,6 +1391,18 @@ function explainDuplicateRow(row) {
       "Cluster #" + clusterNum + " — matched on " + String(matchReason).replace(/_/g, " ") + ", " + dateSpread + " day(s) apart." +
       (confirmed ? "" : " This is a WEAKER, amount-only signal (no shared invoice/voucher number) — review carefully before treating it as a real duplicate."),
     legalCitation: "ITC may only be claimed once per genuine invoice (CGST Act Section 16) — confirm this is a real duplicate, not two separate invoices, before removing anything.",
+  };
+}
+
+// row: [GSTIN, What Disagrees, MENTOR's Proposed Value, Independent Recheck Value, ...Reviewer columns]
+function explainVerificationFlagRow(row) {
+  const gstin = row[0], field = row[1], proposed = row[2], recomputed = row[3];
+  return {
+    ruleLabel: "Verification Disagreement",
+    whichRuleFired:
+      "GSTIN " + gstin + " — MENTOR's proposed reconciliation and an independent, separately-coded recheck disagree on " + field +
+      ": proposed \"" + proposed + "\", independently recomputed \"" + recomputed + "\".",
+    legalCitation: "This is an internal consistency flag, not a legal rule — it means two different calculations of the SAME fact produced different answers. Investigate before trusting either side; MENTOR does not decide which one is correct.",
   };
 }
 
@@ -1422,6 +1495,7 @@ function explainGstRow(sheetName, values, selectedRowIndex) {
   else if (sheetName === "GST - Ineligible ITC") rule = explainIneligibleItcRow(row);
   else if (sheetName === "GST - Duplicate Invoices") rule = explainDuplicateRow(row);
   else if (sheetName === "GST - Rate Mismatch") rule = explainRateMismatchRow(row);
+  else if (sheetName === "GST - Verification Flags") rule = explainVerificationFlagRow(row);
 
   const reviewerStatus = String(row[row.length - 2] || "").trim();
   const reviewerNote = String(row[row.length - 1] || "").trim();
@@ -1496,6 +1570,21 @@ function topIssueFromIneligibleItcRow(row, materialityThreshold) {
 function topIssueFromRateMismatchRow(row) {
   const difference = Math.abs(toNumber(row[8]));
   return { amount: roundTo2(difference), reason: "Rate sanity check: expected ~₹" + row[6] + " at " + row[5] + "%, actual ₹" + row[7] + " (" + row[0] + ")", category: "Rate Mismatch", tier: 3 };
+}
+
+// row: [GSTIN, What Disagrees, MENTOR's Proposed Value, Independent Recheck Value, ...Reviewer columns] --
+// shared verbatim by both write time (writeVerificationFlagsSheet, which
+// already has this exact row shape in hand) and the read-back path below,
+// so the amount/reason text can never drift between the two.
+function topIssueFromVerificationFlagRow(row) {
+  const gstin = row[0], field = row[1], proposed = row[2], recomputed = row[3];
+  const bothNumeric = typeof proposed === "number" && typeof recomputed === "number";
+  return {
+    amount: bothNumeric ? roundTo2(Math.abs(recomputed - proposed)) : 0,
+    reason: "Independent recheck disagrees on " + field + " for GSTIN " + gstin + " — proposed " + proposed + ", recomputed " + recomputed,
+    category: "Verification Disagreement",
+    tier: 1,
+  };
 }
 
 // Duplicate Invoices rows are grouped by cluster, not read one-by-one —
@@ -1573,6 +1662,7 @@ const GST_TOP_ISSUE_SHEET_SPECS = [
   { name: "GST - RCM", kind: "rcm" },
   { name: "GST - Ineligible ITC", kind: "ineligibleItc" },
   { name: "GST - Rate Mismatch", kind: "rateMismatch" },
+  { name: "GST - Verification Flags", kind: "verificationFlag" },
 ];
 
 // Returns null if the sheets don't exist yet (nothing to read back) —
@@ -1620,6 +1710,10 @@ async function readGstTopIssuesFromExistingSheets(context) {
     } else if (spec.kind === "rateMismatch") {
       dataRows.forEach(({ row, absoluteIndex }) => {
         topIssues.push({ sheetName: spec.name, rowIndex: absoluteIndex, rowSpan: 1, ...topIssueFromRateMismatchRow(row) });
+      });
+    } else if (spec.kind === "verificationFlag") {
+      dataRows.forEach(({ row, absoluteIndex }) => {
+        topIssues.push({ sheetName: spec.name, rowIndex: absoluteIndex, rowSpan: 1, ...topIssueFromVerificationFlagRow(row) });
       });
     }
   }
@@ -1939,6 +2033,7 @@ if (typeof module !== "undefined" && module.exports) {
     topIssueFromRcmRow,
     topIssueFromIneligibleItcRow,
     topIssueFromRateMismatchRow,
+    topIssueFromVerificationFlagRow,
     topIssuesFromDuplicateDataRows,
     buildTaxBreakdown,
     isDataRow,

@@ -29,6 +29,7 @@ const { computeGstSourceDataHash } = require("./gst-source-data-hash.js");
 const { recognizeGstSheets } = require("../gst-reconciliation/gst-reconciliation.js");
 const { identifyGstWorkflow } = require("../gst-reconciliation/gst-workflows.js");
 const { reconcileGstr2aVsBooks } = require("../gst-reconciliation/gstr2a-vs-books-reconciler.js");
+const { verifyVendorReconciliation } = require("../gst-reconciliation/finding-verifier.js");
 const { detectWrongHead } = require("../gst-reconciliation/wrong-head-detector.js");
 const { detectCrossSheetWrongHead } = require("../gst-reconciliation/cross-sheet-wrong-head-detector.js");
 const { detectInvoiceLevelExtras } = require("../gst-reconciliation/extra-invoice-detector.js");
@@ -299,6 +300,11 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
   const booksInput = { values: booksSheet.result.values, headerRowIndex: booksSheet.result.headerRowIndex, columns: booksSheet.result.columns };
 
   const comparisonSummary = reconcileGstr2aVsBooks(gstr2aInput, booksInput);
+  // Independent, deterministic re-check of Step 1's own output -- a
+  // genuinely separate code path (see finding-verifier.js's docstring for
+  // why), not a second pass of compareAggregates()'s own logic. Never
+  // overrides comparisonSummary; both sides are kept and surfaced.
+  const vendorVerification = verifyVendorReconciliation(gstr2aInput, booksInput, comparisonSummary.vendors);
   const wrongHeadResult = detectWrongHead(gstr2aInput.values, gstr2aInput.headerRowIndex, gstr2aInput.columns);
   const crossSheetWrongHeadResult = detectCrossSheetWrongHead(gstr2aInput, booksInput);
 
@@ -373,6 +379,7 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     itcBySource.some((s) => s.result.applicable && s.result.flagged.length > 0),
     dupBySource.some((s) => s.result.applicable && s.result.clusters.length > 0),
     rateMismatchBySource.some((s) => s.result.applicable && s.result.flagged.length > 0),
+    vendorVerification.disagreementCount > 0,
   ].filter(Boolean).length;
 
   const unresolvedItemCount =
@@ -385,7 +392,8 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     rcmBySource.reduce((sum, s) => sum + s.result.flagged.length, 0) +
     itcBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.flagged.length : 0), 0) +
     dupBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.clusters.length : 0), 0) +
-    rateMismatchBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.flagged.length : 0), 0);
+    rateMismatchBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.flagged.length : 0), 0) +
+    vendorVerification.disagreementCount;
 
   return {
     key: mentorGstWorkbookKey(gstr2aSheet.sheetName, booksSheet.sheetName),
@@ -397,6 +405,7 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     gstr2aHeaderRowIndex: gstr2aInput.headerRowIndex,
     booksHeaderRowIndex: booksInput.headerRowIndex,
     comparisonSummary,
+    vendorVerification,
     invoiceLevelExtrasResult,
     wrongHeadResult,
     crossSheetWrongHeadResult,
@@ -680,7 +689,20 @@ function mentorHideGstProposalCard() {
 // Invoices"). A category not in this list (shouldn't happen -- every
 // category string is defined in gst-report-writer.js) is appended at the
 // end rather than silently dropped.
-const MENTOR_GST_CATEGORY_ORDER = ["Extra in Books", "Extra in 2A", "Possible Match", "Mismatch", "Wrong Head", "RCM", "Ineligible ITC", "Duplicate Invoices", "Possible Duplicate Invoices", "Rate Mismatch"];
+// "Verification Disagreement" comes FIRST, ahead of every business
+// category — it isn't a finding about the client's data, it's a flag
+// about MENTOR's own reliability on a specific item (see finding-
+// verifier.js), which makes it the single most important thing to see
+// before anything else if it's ever non-empty.
+const MENTOR_GST_CATEGORY_ORDER = ["Verification Disagreement", "Extra in Books", "Extra in 2A", "Possible Match", "Mismatch", "Wrong Head", "RCM", "Ineligible ITC", "Duplicate Invoices", "Possible Duplicate Invoices", "Rate Mismatch"];
+
+// Categories that are never collapsible and always render open,
+// regardless of mentorGstExpandedCategories -- currently just
+// Verification Disagreement (see MENTOR_GST_CATEGORY_ORDER's comment
+// above). This section is normally empty (zero items), so "always
+// expanded" costs nothing in the common case and matters exactly when
+// something is genuinely wrong.
+const MENTOR_GST_ALWAYS_EXPANDED_CATEGORIES = new Set(["Verification Disagreement"]);
 
 function mentorGstFormatAmount(amount) {
   return "₹" + Math.round(Math.abs(amount)).toLocaleString("en-IN");
@@ -754,7 +776,7 @@ function groupTopIssuesByCategory(topIssues, searchTerm) {
 // expand a section just to see whether their match is inside it. Clearing
 // the search reverts to whatever the user had manually toggled.
 function mentorGstIsCategoryExpanded(category, expandedCategories, hasActiveSearch) {
-  return hasActiveSearch || expandedCategories.has(category);
+  return MENTOR_GST_ALWAYS_EXPANDED_CATEGORIES.has(category) || hasActiveSearch || expandedCategories.has(category);
 }
 
 window.mentorGstToggleCategorySection = function (category) {
@@ -1015,12 +1037,27 @@ function mentorRenderGstTopIssuesList() {
   } else {
     grouped.forEach((group, groupIndex) => {
       const isExpanded = mentorGstIsCategoryExpanded(group.category, mentorGstExpandedCategories, hasActiveSearch);
+      const isFlagged = MENTOR_GST_ALWAYS_EXPANDED_CATEGORIES.has(group.category);
       const arrow = isExpanded ? "▾" : "▸";
-      html += "<div style='margin-top:" + (groupIndex === 0 ? "8" : "10") + "px;'>";
-      html +=
-        "<a href='#' onclick=\"mentorGstToggleCategorySection('" + group.category + "'); return false;\" class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--ink-soft);text-decoration:underline;cursor:pointer;\">" +
-        arrow + " " + mentorGstEscapeHtml(group.category) + " (" + group.items.length + ")</a>";
-      html += "</div>";
+      const topMargin = groupIndex === 0 ? "8" : "10";
+
+      // Verification Disagreement never collapses and gets a visually
+      // distinct red-flagged wrapper (header + list together, not just
+      // the header line) — it's a flag about MENTOR's own output, not a
+      // business finding, and shouldn't blend in with the plain mono
+      // category headers used for everything else.
+      if (isFlagged) {
+        html += "<div style='margin-top:" + topMargin + "px;background:var(--red-bg);border-left:3px solid var(--red);border-radius:4px;padding:6px 8px;'>";
+        html +=
+          "<span class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--red);\">⚠ " +
+          mentorGstEscapeHtml(group.category) + " (" + group.items.length + ")</span>";
+      } else {
+        html += "<div style='margin-top:" + topMargin + "px;'>";
+        html +=
+          "<a href='#' onclick=\"mentorGstToggleCategorySection('" + group.category + "'); return false;\" class='mentor-label' style=\"font-family:'JetBrains Mono','Consolas',monospace;text-transform:uppercase;letter-spacing:0.04em;font-size:10px;color:var(--ink-soft);text-decoration:underline;cursor:pointer;\">" +
+          arrow + " " + mentorGstEscapeHtml(group.category) + " (" + group.items.length + ")</a>";
+      }
+
       if (isExpanded) {
         html += "<ol style='margin:6px 0 6px 0;padding-left:16px;'>";
         group.items.forEach((issue) => {
@@ -1031,6 +1068,7 @@ function mentorRenderGstTopIssuesList() {
         });
         html += "</ol>";
       }
+      html += "</div>";
     });
   }
 
