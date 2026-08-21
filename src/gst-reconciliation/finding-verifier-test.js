@@ -16,6 +16,17 @@
  *      from the proposed comparison output is caught as
  *      "missing_from_summary" — not silently skipped.
  *
+ * Also proves the Phase 2 duplicate-cluster check:
+ *   5. Against the REAL detector's own genuine clusters, the verifier
+ *      agrees -- zero false positives, same principle as (1).
+ *   6. A cluster whose member list points at the WRONG rowIndex (a stale/
+ *      mismatched row reference) is caught.
+ *   7. A cluster whose claimed matchReason ("same_invoice_number") isn't
+ *      actually supported by the raw data (members' real identifiers
+ *      differ) is caught.
+ *   8. A cluster's claimed dateSpreadDays disagreeing with the members'
+ *      own independently-parsed dates is caught.
+ *
  * All data is synthetic/fictional — made-up vendor names and GSTINs
  * constructed purely to satisfy the legal GSTIN format (see gstin.js),
  * not sourced from any real company or real file.
@@ -26,7 +37,17 @@
 const { extractSheetSignals } = require("../sheet-classifier/signal-extractor.js");
 const { recognizeGstRole } = require("./gst-role-recognizer.js");
 const { reconcileGstr2aVsBooks } = require("./gstr2a-vs-books-reconciler.js");
-const { verifyVendorReconciliation, independentlyAggregateByGstin, toNumberIndependent, normalizeGstinIndependent } = require("./finding-verifier.js");
+const { findDuplicateInvoices } = require("./duplicate-invoice-detector.js");
+const {
+  verifyVendorReconciliation,
+  independentlyAggregateByGstin,
+  toNumberIndependent,
+  normalizeGstinIndependent,
+  verifyDuplicateClusters,
+  verifyDuplicateClustersBySource,
+  normalizeIdentifierIndependent,
+  parseDateIndependent,
+} = require("./finding-verifier.js");
 
 let failures = 0;
 function assert(condition, description) {
@@ -167,12 +188,154 @@ function runIndependentHelpers() {
   console.log("");
 }
 
+const GSTIN_DUP = "27ZZAPL5432Q1Z9";
+const DUP_COLUMNS = { gstin: 0, invoiceNumber: 2, voucherNumber: null, taxableValue: 3, igst: null, cgst: null, sgst: null, dateColumns: [1] };
+const DUP_HEADER_ROW = ["GSTIN", "Date", "Invoice No", "Taxable Value"];
+
+function buildDupSourceInput(rows) {
+  return { values: [DUP_HEADER_ROW, ...rows], headerRowIndex: 0, columns: DUP_COLUMNS };
+}
+
+function runDuplicateNoFalsePositives() {
+  console.log("-- Duplicate clusters: no false positives against the REAL detector's own genuine clusters --\n");
+
+  const sourceInput = buildDupSourceInput([
+    [GSTIN_DUP, "2026-05-01", "INV-100", 10000],
+    [GSTIN_DUP, "2026-05-03", "INV-100", 10000],
+    [GSTIN_DUP, "2026-06-10", "INV-200", 5000],
+  ]);
+  const detected = findDuplicateInvoices(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  assert(detected.clusters.length === 1, "sanity check: the real detector finds exactly one genuine cluster (INV-100 twice)");
+
+  const verification = verifyDuplicateClusters(sourceInput, detected.clusters);
+  assert(verification.totalChecked === 1, "one cluster checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the detector's own correct cluster");
+  assert(verification.results[0].status === "verified", "the individual result reports 'verified'");
+
+  console.log("");
+}
+
+function runDuplicateCatchesWrongRowIndex() {
+  console.log("-- Duplicate clusters: catches a member pointing at the WRONG row --\n");
+
+  const sourceInput = buildDupSourceInput([
+    [GSTIN_DUP, "2026-05-01", "INV-100", 10000], // rowIndex 0
+    [GSTIN_DUP, "2026-05-03", "INV-100", 10000], // rowIndex 1
+    [GSTIN_DUP, "2026-06-10", "INV-200", 5000], // rowIndex 2 -- NOT part of the cluster
+  ]);
+  const detected = findDuplicateInvoices(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  const realCluster = detected.clusters[0];
+
+  // Simulate a bug: the second member's rowIndex is corrupted to point at
+  // row 2 (INV-200, a completely different invoice) instead of the real
+  // row 1.
+  const corrupted = { ...realCluster, members: [realCluster.members[0], { ...realCluster.members[1], rowIndex: 2 }] };
+
+  const verification = verifyDuplicateClusters(sourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the corrupted cluster is flagged");
+  const identifierDisagreement = verification.results[0].disagreements.find((d) => d.field === "member[1].identifier");
+  assert(!!identifierDisagreement, "flags that member[1]'s claimed identifier doesn't match what row 2 actually holds");
+  assert(identifierDisagreement.proposed === "INV-100" && identifierDisagreement.recomputed === "INV-200", "reports both the wrongly-claimed identifier and what the row actually holds");
+
+  console.log("");
+}
+
+function runDuplicateCatchesUnsupportedMatchReason() {
+  console.log("-- Duplicate clusters: catches a matchReason claim the raw data doesn't actually support --\n");
+
+  const sourceInput = buildDupSourceInput([
+    [GSTIN_DUP, "2026-05-01", "INV-100", 10000], // rowIndex 0
+    [GSTIN_DUP, "2026-05-03", "INV-999", 10000], // rowIndex 1 -- a DIFFERENT invoice number
+  ]);
+
+  // Simulate a bug: a cluster claims "same_invoice_number" for two rows
+  // that don't actually share one -- INV-100 vs INV-999.
+  const corrupted = {
+    gstin: GSTIN_DUP,
+    matchReason: "same_invoice_number",
+    dateSpreadDays: 2,
+    members: [
+      { rowIndex: 0, identifier: "INV-100", amount: 10000, date: new Date(Date.UTC(2026, 4, 1)) },
+      { rowIndex: 1, identifier: "INV-999", amount: 10000, date: new Date(Date.UTC(2026, 4, 3)) },
+    ],
+  };
+
+  const verification = verifyDuplicateClusters(sourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the cluster is flagged");
+  const sharedIdentifierDisagreement = verification.results[0].disagreements.find((d) => d.field.startsWith("cluster.sharedIdentifier"));
+  assert(!!sharedIdentifierDisagreement, "flags that the members don't actually share one identifier, contradicting the claimed matchReason");
+
+  console.log("");
+}
+
+function runDuplicateCatchesWrongDateSpread() {
+  console.log("-- Duplicate clusters: catches a claimed dateSpreadDays that doesn't match the members' real dates --\n");
+
+  const sourceInput = buildDupSourceInput([
+    [GSTIN_DUP, "2026-05-01", "INV-100", 10000],
+    [GSTIN_DUP, "2026-05-03", "INV-100", 10000],
+  ]);
+  const detected = findDuplicateInvoices(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  const realCluster = detected.clusters[0];
+
+  const corrupted = { ...realCluster, dateSpreadDays: 99 }; // real spread is 2 days
+
+  const verification = verifyDuplicateClusters(sourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the corrupted date spread is flagged");
+  const spreadDisagreement = verification.results[0].disagreements.find((d) => d.field === "dateSpreadDays");
+  assert(spreadDisagreement.proposed === 99 && spreadDisagreement.recomputed === 2, "reports both the wrongly-claimed spread and the real independently-recomputed spread");
+
+  console.log("");
+}
+
+function runDuplicateClustersBySource() {
+  console.log("-- Duplicate clusters: verifyDuplicateClustersBySource combines both sheets, tagging each result's source --\n");
+
+  const gstr2aSource = buildDupSourceInput([
+    [GSTIN_DUP, "2026-05-01", "INV-100", 10000],
+    [GSTIN_DUP, "2026-05-03", "INV-100", 10000],
+  ]);
+  const booksSource = buildDupSourceInput([
+    [GSTIN_DUP, "2026-07-01", "INV-500", 8000],
+    [GSTIN_DUP, "2026-07-02", "INV-500", 8000],
+  ]);
+
+  const dupBySource = [
+    { sheetName: "2A", role: "gstr2a", ...gstr2aSource, result: findDuplicateInvoices(gstr2aSource.values, gstr2aSource.headerRowIndex, gstr2aSource.columns) },
+    { sheetName: "Books", role: "purchase_register", ...booksSource, result: findDuplicateInvoices(booksSource.values, booksSource.headerRowIndex, booksSource.columns) },
+  ];
+
+  const verification = verifyDuplicateClustersBySource(dupBySource);
+  assert(verification.totalChecked === 2, "one genuine cluster from each of the two sheets, both checked");
+  assert(verification.disagreementCount === 0, "both are correct, zero disagreements");
+  assert(verification.results.every((r) => r.sheetName === "2A" || r.sheetName === "Books"), "every result is tagged with which sheet it came from");
+
+  console.log("");
+}
+
+function runDuplicateHelpers() {
+  console.log("-- Duplicate-cluster independent helpers --\n");
+
+  assert(normalizeIdentifierIndependent("  006 ") === "6", "normalizeIdentifierIndependent strips leading zeros on a purely-numeric identifier, matching duplicate-invoice-detector.js's own rule");
+  assert(normalizeIdentifierIndependent("OS0015AB") === "OS0015AB", "an alphanumeric identifier's leading zeros are left alone -- they're structural, not padding");
+  assert(parseDateIndependent("2026-05-01").getUTCFullYear() === 2026, "parseDateIndependent parses an ISO date");
+  assert(parseDateIndependent("01-05-2026").getUTCMonth() === 4, "parseDateIndependent parses DD-MM-YYYY (May is month index 4)");
+
+  console.log("");
+}
+
 function run() {
   runNoFalsePositives();
   runCatchesCorruptedAmount();
   runCatchesCorruptedStatus();
   runCatchesMissingFromSummary();
   runIndependentHelpers();
+  runDuplicateNoFalsePositives();
+  runDuplicateCatchesWrongRowIndex();
+  runDuplicateCatchesUnsupportedMatchReason();
+  runDuplicateCatchesWrongDateSpread();
+  runDuplicateClustersBySource();
+  runDuplicateHelpers();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

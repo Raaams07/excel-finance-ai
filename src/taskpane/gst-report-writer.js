@@ -593,16 +593,22 @@ async function writeMismatchSheet(context, comparisonSummary, sheetNames) {
 
 /* ============================================================
    Verification Flags — an independent, deterministic re-check of the
-   vendor match/mismatch above (finding-verifier.js). Normally EMPTY; a
-   row here means MENTOR's own proposed comparison and a separately
-   written recomputation disagree on a fact that should be unambiguous.
-   See finding-verifier.js's docstring for why this is a genuinely
-   separate code path, not a second pass of compareAggregates() itself.
+   findings above (finding-verifier.js): vendor match/mismatch on 'GST -
+   Mismatch', and duplicate-invoice clusters on 'GST - Duplicate
+   Invoices'. Normally EMPTY; a row here means MENTOR's own proposal and
+   a separately written recomputation disagree on a fact that should be
+   unambiguous. See finding-verifier.js's docstring for why this is a
+   genuinely separate code path, not a second pass of the same logic.
+   One shared sheet across every verified finding type, not one sheet
+   per type — the row shape (GSTIN, Finding Type, What Disagrees,
+   Proposed, Recomputed) already generalizes, and a reviewer scanning
+   for "is anything wrong with MENTOR's own output" shouldn't need to
+   check multiple sheets to find out.
    ============================================================ */
 
-const VERIFICATION_FLAGS_HEADERS = ["GSTIN", "What Disagrees", "MENTOR's Proposed Value", "Independent Recheck Value"];
-const VERIFICATION_FLAGS_RUPEE_COLUMNS = [2, 3]; // numeric for amount disagreements; a status/missing-vendor row holds text here instead, which Excel just displays as-is under a currency format (see applyRupeeNumberFormat's own comment)
-const VERIFICATION_FLAGS_KEY_COLUMNS = [0, 1]; // GSTIN + which field disagreed
+const VERIFICATION_FLAGS_HEADERS = ["GSTIN", "Finding Type", "What Disagrees", "MENTOR's Proposed Value", "Independent Recheck Value"];
+const VERIFICATION_FLAGS_RUPEE_COLUMNS = [3, 4]; // numeric for amount disagreements; a status/text row holds text here instead, which Excel just displays as-is under a currency format (see applyRupeeNumberFormat's own comment)
+const VERIFICATION_FLAGS_KEY_COLUMNS = [0, 1, 2]; // GSTIN + finding type + which field disagreed
 
 const VERIFICATION_FIELD_LABELS = {
   status: "Match Status",
@@ -615,7 +621,10 @@ const VERIFICATION_FIELD_LABELS = {
   "books.cgst": "Books CGST",
   "books.sgst": "Books SGST",
   missing_from_summary: "Vendor missing from the proposed summary entirely",
+  dateSpreadDays: "Cluster Date Spread (days)",
 };
+
+const VENDOR_MISMATCH_FINDING_TYPE = "Vendor Mismatch";
 
 // One row per (GSTIN, disagreeing field) — flattened rather than one row
 // per GSTIN, since a genuine bug could disagree on several fields for the
@@ -628,22 +637,39 @@ function verificationFlagRows(vendorVerification) {
       if (d.field === "missing_from_summary") {
         const gstr2aTax = roundTo2(d.recomputed.gstr2a.igst + d.recomputed.gstr2a.cgst + d.recomputed.gstr2a.sgst);
         const booksTax = roundTo2(d.recomputed.books.igst + d.recomputed.books.cgst + d.recomputed.books.sgst);
-        rows.push([r.gstin, VERIFICATION_FIELD_LABELS.missing_from_summary, "(not present in proposed summary)", "2A tax total ₹" + gstr2aTax + ", Books tax total ₹" + booksTax]);
+        rows.push([r.gstin, VENDOR_MISMATCH_FINDING_TYPE, VERIFICATION_FIELD_LABELS.missing_from_summary, "(not present in proposed summary)", "2A tax total ₹" + gstr2aTax + ", Books tax total ₹" + booksTax]);
       } else {
-        rows.push([r.gstin, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+        rows.push([r.gstin, VENDOR_MISMATCH_FINDING_TYPE, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
       }
     });
   });
   return rows;
 }
 
-async function writeVerificationFlagsSheet(context, vendorVerification, sheetNames) {
+// One row per (cluster, disagreeing field) — duplicateVerification comes
+// from finding-verifier.js's verifyDuplicateClustersBySource(), whose
+// per-cluster results already carry the source sheetName (2A vs Books
+// clusters are detected independently within each sheet — see
+// duplicate-invoice-detector.js's own docstring for why).
+function duplicateClusterVerificationFlagRows(duplicateVerification) {
+  const rows = [];
+  duplicateVerification.results.forEach((r) => {
+    if (r.status !== "disagreement") return;
+    const findingType = "Duplicate Cluster (" + r.sheetName + ")";
+    r.disagreements.forEach((d) => {
+      rows.push([r.gstin, findingType, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+    });
+  });
+  return rows;
+}
+
+async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, sheetNames) {
   const explanation = [
-    "Independent, deterministic re-check of the GSTIN-level match/mismatch on 'GST - Mismatch' (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using a separately written calculation, not by re-running the same comparison code.",
-    "This sheet should normally be EMPTY. A row here means MENTOR's own proposed reconciliation and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN's presence, a match status) — investigate before trusting either side.",
+    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch') and duplicate-invoice clusters ('GST - Duplicate Invoices').",
+    "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN, a date spread, a match status) — investigate before trusting either side.",
     "Not auto-resolved — MENTOR does not decide which side is right.",
   ];
-  const rows = verificationFlagRows(vendorVerification);
+  const rows = verificationFlagRows(vendorVerification).concat(duplicateClusterVerificationFlagRows(duplicateVerification));
   const result = await writeReportSheet(context, "GST - Verification Flags", explanation, VERIFICATION_FLAGS_HEADERS, rows, VERIFICATION_FLAGS_KEY_COLUMNS, VERIFICATION_FLAGS_RUPEE_COLUMNS);
   const itemMeta = rows.map((row, i) => ({ rowSpanStart: i, ...topIssueFromVerificationFlagRow(row) }));
   return attachTopIssueCandidates(result, "GST - Verification Flags", itemMeta);
@@ -1256,7 +1282,7 @@ async function writeGstReconciliationReport(context, data) {
     await writeIneligibleItcSheet(context, data.itcBySource, materialityThreshold),
     await writeDuplicateInvoicesSheet(context, data.dupBySource),
     await writeRateMismatchSheet(context, data.rateMismatchBySource || []),
-    await writeVerificationFlagsSheet(context, data.vendorVerification, data.sheetNames),
+    await writeVerificationFlagsSheet(context, data.vendorVerification, data.duplicateVerification, data.sheetNames),
   ];
   await writeSummarySheet(context, summary, data.sheetNames, materialityThreshold); // no row-level identity — not part of review-note preservation or Top Issues
   await context.sync();
@@ -1418,12 +1444,13 @@ function explainDuplicateRow(row) {
 }
 
 // row: [GSTIN, What Disagrees, MENTOR's Proposed Value, Independent Recheck Value, ...Reviewer columns]
+// row: [GSTIN, Finding Type, What Disagrees, MENTOR's Proposed Value, Independent Recheck Value, ...Reviewer columns]
 function explainVerificationFlagRow(row) {
-  const gstin = row[0], field = row[1], proposed = row[2], recomputed = row[3];
+  const gstin = row[0], findingType = row[1], field = row[2], proposed = row[3], recomputed = row[4];
   return {
-    ruleLabel: "Verification Disagreement",
+    ruleLabel: "Verification Disagreement (" + findingType + ")",
     whichRuleFired:
-      "GSTIN " + gstin + " — MENTOR's proposed reconciliation and an independent, separately-coded recheck disagree on " + field +
+      "GSTIN " + gstin + " — MENTOR's proposed " + findingType + " finding and an independent, separately-coded recheck disagree on " + field +
       ": proposed \"" + proposed + "\", independently recomputed \"" + recomputed + "\".",
     legalCitation: "This is an internal consistency flag, not a legal rule — it means two different calculations of the SAME fact produced different answers. Investigate before trusting either side; MENTOR does not decide which one is correct.",
   };
@@ -1599,16 +1626,16 @@ function topIssueFromRateMismatchRow(row) {
   return { amount: roundTo2(difference), reason: "Rate sanity check: expected ~₹" + row[6] + " at " + row[5] + "%, actual ₹" + row[7] + " (" + row[0] + ")", category: "Rate Mismatch", tier: 3 };
 }
 
-// row: [GSTIN, What Disagrees, MENTOR's Proposed Value, Independent Recheck Value, ...Reviewer columns] --
+// row: [GSTIN, Finding Type, What Disagrees, MENTOR's Proposed Value, Independent Recheck Value, ...Reviewer columns] --
 // shared verbatim by both write time (writeVerificationFlagsSheet, which
 // already has this exact row shape in hand) and the read-back path below,
 // so the amount/reason text can never drift between the two.
 function topIssueFromVerificationFlagRow(row) {
-  const gstin = row[0], field = row[1], proposed = row[2], recomputed = row[3];
+  const gstin = row[0], findingType = row[1], field = row[2], proposed = row[3], recomputed = row[4];
   const bothNumeric = typeof proposed === "number" && typeof recomputed === "number";
   return {
     amount: bothNumeric ? roundTo2(Math.abs(recomputed - proposed)) : 0,
-    reason: "Independent recheck disagrees on " + field + " for GSTIN " + gstin + " — proposed " + proposed + ", recomputed " + recomputed,
+    reason: findingType + " — independent recheck disagrees on " + field + " for GSTIN " + gstin + " — proposed " + proposed + ", recomputed " + recomputed,
     category: "Verification Disagreement",
     tier: 1,
   };

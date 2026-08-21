@@ -29,7 +29,7 @@ const { computeGstSourceDataHash } = require("./gst-source-data-hash.js");
 const { recognizeGstSheets } = require("../gst-reconciliation/gst-reconciliation.js");
 const { identifyGstWorkflow } = require("../gst-reconciliation/gst-workflows.js");
 const { reconcileGstr2aVsBooks } = require("../gst-reconciliation/gstr2a-vs-books-reconciler.js");
-const { verifyVendorReconciliation } = require("../gst-reconciliation/finding-verifier.js");
+const { verifyVendorReconciliation, verifyDuplicateClustersBySource } = require("../gst-reconciliation/finding-verifier.js");
 const { detectWrongHead } = require("../gst-reconciliation/wrong-head-detector.js");
 const { detectCrossSheetWrongHead } = require("../gst-reconciliation/cross-sheet-wrong-head-detector.js");
 const { detectInvoiceLevelExtras } = require("../gst-reconciliation/extra-invoice-detector.js");
@@ -341,6 +341,11 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     { sheetName: gstr2aSheet.sheetName, role: "gstr2a", ...gstr2aInput, result: findDuplicateInvoices(gstr2aInput.values, gstr2aInput.headerRowIndex, gstr2aInput.columns) },
     { sheetName: booksSheet.sheetName, role: "purchase_register", ...booksInput, result: findDuplicateInvoices(booksInput.values, booksInput.headerRowIndex, booksInput.columns) },
   ];
+  // Phase 2 of finding-verifier.js's independent recheck (Phase 1 was
+  // vendor match/mismatch above) -- see that file's own docstring for
+  // exactly what is and isn't independently checked for a duplicate
+  // cluster.
+  const duplicateVerification = verifyDuplicateClustersBySource(dupBySource);
 
   // Standing validation pass (gst-validation.js) — the arithmetic sanity-
   // check backstop, informational only, same treatment as Wrong Head:
@@ -380,6 +385,7 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     dupBySource.some((s) => s.result.applicable && s.result.clusters.length > 0),
     rateMismatchBySource.some((s) => s.result.applicable && s.result.flagged.length > 0),
     vendorVerification.disagreementCount > 0,
+    duplicateVerification.disagreementCount > 0,
   ].filter(Boolean).length;
 
   const unresolvedItemCount =
@@ -393,7 +399,8 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     itcBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.flagged.length : 0), 0) +
     dupBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.clusters.length : 0), 0) +
     rateMismatchBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.flagged.length : 0), 0) +
-    vendorVerification.disagreementCount;
+    vendorVerification.disagreementCount +
+    duplicateVerification.disagreementCount;
 
   return {
     key: mentorGstWorkbookKey(gstr2aSheet.sheetName, booksSheet.sheetName),
@@ -406,6 +413,7 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     booksHeaderRowIndex: booksInput.headerRowIndex,
     comparisonSummary,
     vendorVerification,
+    duplicateVerification,
     invoiceLevelExtrasResult,
     wrongHeadResult,
     crossSheetWrongHeadResult,

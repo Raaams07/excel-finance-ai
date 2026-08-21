@@ -229,6 +229,18 @@ async function runPass2(label, pass1Result, seededStores) {
       .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
   }
 
+  // Phase 2: independent recheck of the duplicate-invoice clusters found
+  // for each source sheet.
+  const dv = proposal.duplicateVerification;
+  if (dv.disagreementCount === 0) {
+    console.log(`  Duplicate cluster verification: OK -- 0 disagreements across ${dv.totalChecked} cluster(s)`);
+  } else {
+    console.log(`  Duplicate cluster verification: ${dv.disagreementCount} DISAGREEMENT(S) across ${dv.totalChecked} cluster(s) -- investigate:`);
+    dv.results
+      .filter((r) => r.status === "disagreement")
+      .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} (${r.sheetName}) -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
+  }
+
   if (label === "Basai Steel Traders Apr-Aug") {
     const diff = Math.abs(summary.totalTaxPerBooks - APR_AUG_EXPECTED_BOOKS_TOTAL);
     if (diff < 1) {
