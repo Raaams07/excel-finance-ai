@@ -49,6 +49,22 @@ function computeGstSourceDataHash(gstr2aValues, booksValues) {
   return fnv1aHash(combined) + "-" + gstr2aValues.length + "x" + booksValues.length + "-" + combined.length;
 }
 
+// Same fingerprint, generalized to an arbitrary NUMBER of sheets — for the
+// GSTR-1/3B/Books period-reconciliation workflow, which (unlike the fixed
+// 2A+Books pair above) can involve any number of sheets holding any
+// number of recognized blocks, not one fixed pair. Deliberately a
+// SEPARATE function, not a rewrite of computeGstSourceDataHash() above —
+// that one's exact output format must stay byte-for-byte stable, since an
+// already-generated real workbook has ITS stored hash format saved in
+// context.workbook.settings and a format change would force every
+// existing user's next scan to look like "data changed" even when
+// nothing did.
+function computeGstSourceDataHashForSheets(sheetsValues) {
+  const combined = sheetsValues.map(serializeSheetValues).join(SHEET_SEPARATOR);
+  const rowCounts = sheetsValues.map((v) => v.length).join("x");
+  return fnv1aHash(combined) + "-" + rowCounts + "-" + combined.length;
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { computeGstSourceDataHash };
+  module.exports = { computeGstSourceDataHash, computeGstSourceDataHashForSheets };
 }

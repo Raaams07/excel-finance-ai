@@ -7,7 +7,7 @@
  * Run with: node src/taskpane/gst-source-data-hash-test.js
  */
 
-const { computeGstSourceDataHash } = require("./gst-source-data-hash.js");
+const { computeGstSourceDataHash, computeGstSourceDataHashForSheets } = require("./gst-source-data-hash.js");
 
 let failures = 0;
 function assert(condition, description) {
@@ -63,8 +63,24 @@ function runTests() {
   console.log("");
 }
 
+function runForSheetsTests() {
+  console.log("-- computeGstSourceDataHashForSheets(): the same fingerprint, generalized to N sheets --\n");
+
+  const sheetA = [["Month", "CGST"], ["April", 900]];
+  const sheetB = [["Month", "IGST"], ["April", 100]];
+  const sheetC = [["Tag", "Amount"], ["RCM", 2648]];
+
+  assert(computeGstSourceDataHashForSheets([sheetA, sheetB, sheetC]) === computeGstSourceDataHashForSheets([sheetA, sheetB, sheetC]), "same N sheets -> same hash, deterministically");
+  assert(computeGstSourceDataHashForSheets([sheetA, sheetB]) !== computeGstSourceDataHashForSheets([sheetA, sheetB, sheetC]), "adding a third sheet changes the hash");
+  assert(computeGstSourceDataHashForSheets([sheetA, sheetB]) !== computeGstSourceDataHashForSheets([sheetB, sheetA]), "sheet ORDER matters -- [A,B] and [B,A] hash differently, matching how a real scan reads sheets in a stable, but not necessarily commutative-safe, order");
+  assert(typeof computeGstSourceDataHashForSheets([]) === "string" && computeGstSourceDataHashForSheets([]).length > 0, "zero sheets still produces a valid non-empty hash string, no crash");
+
+  console.log("");
+}
+
 function run() {
   runTests();
+  runForSheetsTests();
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);
     process.exitCode = 1;
