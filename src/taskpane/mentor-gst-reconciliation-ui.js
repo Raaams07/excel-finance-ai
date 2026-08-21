@@ -29,7 +29,7 @@ const { computeGstSourceDataHash } = require("./gst-source-data-hash.js");
 const { recognizeGstSheets } = require("../gst-reconciliation/gst-reconciliation.js");
 const { identifyGstWorkflow } = require("../gst-reconciliation/gst-workflows.js");
 const { reconcileGstr2aVsBooks } = require("../gst-reconciliation/gstr2a-vs-books-reconciler.js");
-const { verifyVendorReconciliation, verifyDuplicateClustersBySource, verifyRateMismatchBySource } = require("../gst-reconciliation/finding-verifier.js");
+const { verifyVendorReconciliation, verifyDuplicateClustersBySource, verifyRateMismatchBySource, verifyWrongHeadFindings, verifyCrossSheetWrongHeadFindings } = require("../gst-reconciliation/finding-verifier.js");
 const { detectWrongHead } = require("../gst-reconciliation/wrong-head-detector.js");
 const { detectCrossSheetWrongHead } = require("../gst-reconciliation/cross-sheet-wrong-head-detector.js");
 const { detectInvoiceLevelExtras } = require("../gst-reconciliation/extra-invoice-detector.js");
@@ -307,6 +307,11 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
   const vendorVerification = verifyVendorReconciliation(gstr2aInput, booksInput, comparisonSummary.vendors);
   const wrongHeadResult = detectWrongHead(gstr2aInput.values, gstr2aInput.headerRowIndex, gstr2aInput.columns);
   const crossSheetWrongHeadResult = detectCrossSheetWrongHead(gstr2aInput, booksInput);
+  // Phase 4 of finding-verifier.js's independent recheck (Phases 1-3
+  // above) -- see that file's own docstring for exactly what is and
+  // isn't independently checked for each of the two Wrong Head detectors.
+  const wrongHeadVerification = verifyWrongHeadFindings(gstr2aInput, wrongHeadResult.applicable ? wrongHeadResult.flagged : []);
+  const crossSheetWrongHeadVerification = verifyCrossSheetWrongHeadFindings(gstr2aInput, booksInput, crossSheetWrongHeadResult.applicable ? crossSheetWrongHeadResult.flagged : []);
 
   // Computed BEFORE invoiceLevelExtrasResult (below) — an invoice already
   // correctly classified as RCM has no reason to also independently exist
@@ -392,6 +397,8 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     vendorVerification.disagreementCount > 0,
     duplicateVerification.disagreementCount > 0,
     rateMismatchVerification.disagreementCount > 0,
+    wrongHeadVerification.disagreementCount > 0,
+    crossSheetWrongHeadVerification.disagreementCount > 0,
   ].filter(Boolean).length;
 
   const unresolvedItemCount =
@@ -407,7 +414,9 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     rateMismatchBySource.reduce((sum, s) => sum + (s.result.applicable ? s.result.flagged.length : 0), 0) +
     vendorVerification.disagreementCount +
     duplicateVerification.disagreementCount +
-    rateMismatchVerification.disagreementCount;
+    rateMismatchVerification.disagreementCount +
+    wrongHeadVerification.disagreementCount +
+    crossSheetWrongHeadVerification.disagreementCount;
 
   return {
     key: mentorGstWorkbookKey(gstr2aSheet.sheetName, booksSheet.sheetName),
@@ -422,6 +431,8 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     vendorVerification,
     duplicateVerification,
     rateMismatchVerification,
+    wrongHeadVerification,
+    crossSheetWrongHeadVerification,
     invoiceLevelExtrasResult,
     wrongHeadResult,
     crossSheetWrongHeadResult,

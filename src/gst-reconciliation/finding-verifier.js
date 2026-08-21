@@ -39,7 +39,29 @@
  * "silently dropped" concern Phase 1's missing_from_summary check
  * covers for vendors).
  *
- * Other finding types (wrong head, RCM, period reconciliation) are a
+ * Phase 4: Wrong Head — TWO detectors write to the same "GST - Wrong
+ * Head" sheet, verified separately:
+ *   - wrong-head-detector.js's detectWrongHead() (single-sheet, 2A's own
+ *     supplier-state-vs-Place-of-Supply check): a per-row classification
+ *     with no matching/pairing step, so like Phase 3 this gets a full
+ *     independent re-derivation plus a false-negative scan.
+ *   - cross-sheet-wrong-head-detector.js's detectCrossSheetWrongHead()
+ *     (2A vs Books, same invoice): its invoice-pairing step (exact match,
+ *     with a fuzzy digit-run fallback for formatting drift) is a
+ *     heuristic decision, same category as Phase 2's clustering — NOT
+ *     re-run here for the same reason. What IS verified: given a CLAIMED
+ *     pairing (these two rows are the same invoice), do the row-identity
+ *     facts (GSTIN) and tax-head facts at those specific rowIndexes
+ *     actually support what's claimed.
+ * Both reuse gst-state-codes.js's stateCodeFromGstin/
+ * extractStateCodeFromPlaceOfSupply directly rather than reimplementing
+ * them — that's a government reference table (39 state/UT codes), not
+ * the decision logic being verified; duplicating it independently would
+ * risk a transcription error creating noise, not catching a real bug.
+ * The actual tax-head CLASSIFICATION (igst/cgst/sgst amounts -> a head
+ * label) is independently reimplemented, same as every other phase.
+ *
+ * Other finding types (RCM, period reconciliation) are a
  * later phase, not covered here yet.
  *
  * "Propose, don't auto-execute" applies here too, in a specific sense:
@@ -51,6 +73,8 @@
 
 const { DEFAULT_AMOUNT_TOLERANCE } = require("./duplicate-invoice-detector.js");
 const { TOLERANCE_FLOOR: RATE_MISMATCH_TOLERANCE_FLOOR, TOLERANCE_PERCENT: RATE_MISMATCH_TOLERANCE_PERCENT } = require("./rate-mismatch-detector.js");
+const { TOLERANCE: WRONG_HEAD_TOLERANCE } = require("./wrong-head-detector.js");
+const { stateCodeFromGstin, extractStateCodeFromPlaceOfSupply } = require("./gst-state-codes.js");
 
 // Bug-catching tolerance for comparing the SAME figure computed two
 // different ways — not the business-policy noise tolerance (that's the
@@ -479,6 +503,207 @@ function verifyRateMismatchBySource(rateMismatchBySource) {
   };
 }
 
+/* ============================================================
+   Phase 4: Wrong Head (single-sheet + cross-sheet)
+   ============================================================ */
+
+// Mirrors wrong-head-detector.js's actualTaxHead() rule -- independently
+// reimplemented, same reasoning as every other *Independent helper in
+// this file.
+function actualTaxHeadIndependent(igst, cgst, sgst) {
+  const hasIgst = Math.abs(igst) > WRONG_HEAD_TOLERANCE;
+  const hasCgstSgst = Math.abs(cgst) > WRONG_HEAD_TOLERANCE || Math.abs(sgst) > WRONG_HEAD_TOLERANCE;
+  if (hasIgst && hasCgstSgst) return "mixed";
+  if (hasIgst) return "igst";
+  if (hasCgstSgst) return "cgst_sgst";
+  return "none";
+}
+
+// Mirrors wrong-head-detector.js's own inline expected-head rule (same
+// state as Place of Supply -> CGST+SGST, IGST Act Section 8; different
+// state -> IGST, IGST Act Section 7) -- independently reimplemented as
+// its own function. Null when either state code can't be resolved,
+// same as the original (which simply skips the row in that case).
+function expectedTaxHeadIndependent(supplierStateCode, placeOfSupplyStateCode) {
+  if (!supplierStateCode || !placeOfSupplyStateCode) return null;
+  return supplierStateCode === placeOfSupplyStateCode ? "cgst_sgst" : "igst";
+}
+
+// Independently re-derives everything detectWrongHead() computes for ONE
+// row, straight from the raw sheet -- never from the detector's already-
+// computed flagged-item fields. stateCodeFromGstin/
+// extractStateCodeFromPlaceOfSupply are reused directly (see this file's
+// own docstring, Phase 4 section, for why a reference table is shared
+// rather than re-transcribed).
+function independentlyComputeWrongHeadRow(dataRows, columns, rowIndex) {
+  const row = dataRows[rowIndex];
+  if (!row) return null;
+  const gstinRaw = columns.gstin !== null && columns.gstin !== undefined ? row[columns.gstin] : null;
+  const gstin = gstinRaw ? normalizeGstinIndependent(gstinRaw) : null;
+  const placeOfSupplyRaw = columns.placeOfSupply !== null && columns.placeOfSupply !== undefined ? row[columns.placeOfSupply] : null;
+  const supplierStateCode = gstin ? stateCodeFromGstin(gstin) : null;
+  const placeOfSupplyStateCode = placeOfSupplyRaw !== null && placeOfSupplyRaw !== undefined ? extractStateCodeFromPlaceOfSupply(placeOfSupplyRaw) : null;
+  const igst = columns.igst !== null && columns.igst !== undefined ? toNumberIndependent(row[columns.igst]) : 0;
+  const cgst = columns.cgst !== null && columns.cgst !== undefined ? toNumberIndependent(row[columns.cgst]) : 0;
+  const sgst = columns.sgst !== null && columns.sgst !== undefined ? toNumberIndependent(row[columns.sgst]) : 0;
+  const actual = actualTaxHeadIndependent(igst, cgst, sgst);
+  const expected = expectedTaxHeadIndependent(supplierStateCode, placeOfSupplyStateCode);
+  return { gstin, supplierStateCode, placeOfSupplyStateCode, igst, cgst, sgst, actual, expected };
+}
+
+// Which issue (if any) a row's independently recomputed facts warrant --
+// null means "not flagged" (either can't judge, nothing charged, or the
+// head is correct), mirroring detectWrongHead()'s own early-return
+// conditions exactly.
+function wrongHeadIssueForRecomputed(recomputed) {
+  if (!recomputed.supplierStateCode || !recomputed.placeOfSupplyStateCode) return null;
+  if (recomputed.actual === "none") return null;
+  if (recomputed.actual === "mixed") return "mixed_tax_heads";
+  if (recomputed.actual !== recomputed.expected) return "wrong_head";
+  return null;
+}
+
+const WRONG_HEAD_FIELDS = ["gstin", "expected", "actual", "supplierStateCode", "placeOfSupplyStateCode", "igst", "cgst", "sgst"];
+const WRONG_HEAD_NUMERIC_FIELDS = new Set(["igst", "cgst", "sgst"]);
+
+// sourceInput: { values, headerRowIndex, columns } -- read straight from
+// the sheet, never from the detector's already-computed output.
+// flagged: detectWrongHead()'s output.flagged.
+function verifyWrongHeadFindings(sourceInput, flagged) {
+  const columns = sourceInput.columns;
+  if (columns.gstin === null || columns.gstin === undefined || columns.placeOfSupply === null || columns.placeOfSupply === undefined) {
+    return { results: [], totalChecked: 0, disagreementCount: 0 }; // not applicable -- same gate detectWrongHead() itself uses
+  }
+
+  const dataRows = sourceInput.headerRowIndex === -1 ? sourceInput.values : sourceInput.values.slice(sourceInput.headerRowIndex + 1);
+  const flaggedRowIndices = new Set(flagged.map((f) => f.rowIndex));
+
+  const results = flagged.map((proposed) => {
+    const recomputed = independentlyComputeWrongHeadRow(dataRows, columns, proposed.rowIndex);
+    const disagreements = [];
+    if (!recomputed) {
+      disagreements.push({ field: "rowIndex", proposed: proposed.rowIndex, recomputed: "row not found at this index" });
+    } else {
+      WRONG_HEAD_FIELDS.forEach((field) => {
+        const proposedValue = WRONG_HEAD_NUMERIC_FIELDS.has(field) ? roundTo2Independent(proposed[field]) : proposed[field];
+        const recomputedValue = WRONG_HEAD_NUMERIC_FIELDS.has(field) ? roundTo2Independent(recomputed[field]) : recomputed[field];
+        const mismatched = WRONG_HEAD_NUMERIC_FIELDS.has(field) ? Math.abs(proposedValue - recomputedValue) > AMOUNT_EPSILON : proposedValue !== recomputedValue;
+        if (mismatched) disagreements.push({ field, proposed: proposedValue, recomputed: recomputedValue });
+      });
+      const recomputedIssue = wrongHeadIssueForRecomputed(recomputed);
+      if (recomputedIssue !== proposed.issue) {
+        disagreements.push({ field: "issue", proposed: proposed.issue, recomputed: recomputedIssue });
+      }
+    }
+    return { rowIndex: proposed.rowIndex, gstin: proposed.gstin || null, status: disagreements.length === 0 ? "verified" : "disagreement", disagreements };
+  });
+
+  // False-negative scan: a row NEVER flagged at all, but whose
+  // independently recomputed facts DO warrant a flag -- the same
+  // "silently dropped" concern as Phase 1/3's own false-negative checks.
+  dataRows.forEach((row, rowIndex) => {
+    if (flaggedRowIndices.has(rowIndex)) return;
+    const recomputed = independentlyComputeWrongHeadRow(dataRows, columns, rowIndex);
+    if (!recomputed) return;
+    const issue = wrongHeadIssueForRecomputed(recomputed);
+    if (issue) {
+      results.push({
+        rowIndex,
+        gstin: recomputed.gstin,
+        status: "disagreement",
+        disagreements: [{ field: "missing_from_flagged", proposed: null, recomputed: { issue, expected: recomputed.expected, actual: recomputed.actual } }],
+      });
+    }
+  });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
+const CROSS_SHEET_WRONG_HEAD_FIELDS = ["gstr2aHead", "booksHead", "expectedHead", "incorrectSide"];
+
+// gstr2aInput/booksInput: { values, headerRowIndex, columns } -- read
+// straight from the sheets, never from the detector's already-computed
+// output.
+// flagged: detectCrossSheetWrongHead()'s output.flagged. Does NOT re-run
+// the invoice-PAIRING step (exact + fuzzy digit-run matching) -- see
+// this file's own docstring, Phase 4 section, for why that's out of
+// scope. What's checked: given the CLAIMED pairing (gstr2aRowIndex,
+// booksRowIndex), do the row-identity and tax-head facts at those
+// specific rows actually support what's claimed.
+function verifyCrossSheetWrongHeadFindings(gstr2aInput, booksInput, flagged) {
+  const gstr2aDataRows = gstr2aInput.headerRowIndex === -1 ? gstr2aInput.values : gstr2aInput.values.slice(gstr2aInput.headerRowIndex + 1);
+  const booksDataRows = booksInput.headerRowIndex === -1 ? booksInput.values : booksInput.values.slice(booksInput.headerRowIndex + 1);
+  const gstr2aColumns = gstr2aInput.columns;
+  const booksColumns = booksInput.columns;
+
+  const results = flagged.map((proposed) => {
+    const gRow = gstr2aDataRows[proposed.gstr2aRowIndex];
+    const bRow = booksDataRows[proposed.booksRowIndex];
+    const disagreements = [];
+
+    if (!gRow || !bRow) {
+      disagreements.push({
+        field: "rowIndex",
+        proposed: "gstr2aRowIndex=" + proposed.gstr2aRowIndex + ", booksRowIndex=" + proposed.booksRowIndex,
+        recomputed: "row not found at claimed index",
+      });
+      return { gstin: proposed.gstin, identifier: proposed.identifier, status: "disagreement", disagreements };
+    }
+
+    // Row identity: does the claimed pairing actually point at rows that
+    // both carry the claimed GSTIN? (The identifier itself is NOT
+    // asserted for equality -- the fuzzy-match fallback deliberately
+    // bridges two differently-formatted identifiers for the SAME
+    // invoice, e.g. "GSTINV/163" vs "163", so a raw-text mismatch there
+    // is the claim being made, not a bug.)
+    const gGstin = gstr2aColumns.gstin !== null && gstr2aColumns.gstin !== undefined ? normalizeGstinIndependent(gRow[gstr2aColumns.gstin]) : null;
+    const bGstin = booksColumns.gstin !== null && booksColumns.gstin !== undefined ? normalizeGstinIndependent(bRow[booksColumns.gstin]) : null;
+    if (gGstin !== proposed.gstin) disagreements.push({ field: "gstr2a.gstin", proposed: proposed.gstin, recomputed: gGstin });
+    if (bGstin !== proposed.gstin) disagreements.push({ field: "books.gstin", proposed: proposed.gstin, recomputed: bGstin });
+
+    const gIgst = gstr2aColumns.igst !== null && gstr2aColumns.igst !== undefined ? toNumberIndependent(gRow[gstr2aColumns.igst]) : 0;
+    const gCgst = gstr2aColumns.cgst !== null && gstr2aColumns.cgst !== undefined ? toNumberIndependent(gRow[gstr2aColumns.cgst]) : 0;
+    const gSgst = gstr2aColumns.sgst !== null && gstr2aColumns.sgst !== undefined ? toNumberIndependent(gRow[gstr2aColumns.sgst]) : 0;
+    const bIgst = booksColumns.igst !== null && booksColumns.igst !== undefined ? toNumberIndependent(bRow[booksColumns.igst]) : 0;
+    const bCgst = booksColumns.cgst !== null && booksColumns.cgst !== undefined ? toNumberIndependent(bRow[booksColumns.cgst]) : 0;
+    const bSgst = booksColumns.sgst !== null && booksColumns.sgst !== undefined ? toNumberIndependent(bRow[booksColumns.sgst]) : 0;
+
+    const recomputed = {
+      gstr2aHead: actualTaxHeadIndependent(gIgst, gCgst, gSgst),
+      booksHead: actualTaxHeadIndependent(bIgst, bCgst, bSgst),
+    };
+
+    const placeOfSupplyRaw = gstr2aColumns.placeOfSupply !== null && gstr2aColumns.placeOfSupply !== undefined ? gRow[gstr2aColumns.placeOfSupply] : null;
+    const supplierStateCode = gGstin ? stateCodeFromGstin(gGstin) : null;
+    const placeOfSupplyStateCode = placeOfSupplyRaw !== null && placeOfSupplyRaw !== undefined ? extractStateCodeFromPlaceOfSupply(placeOfSupplyRaw) : null;
+    recomputed.expectedHead = expectedTaxHeadIndependent(supplierStateCode, placeOfSupplyStateCode);
+
+    recomputed.incorrectSide = null;
+    if (recomputed.expectedHead) {
+      if (recomputed.gstr2aHead === recomputed.expectedHead && recomputed.booksHead !== recomputed.expectedHead) recomputed.incorrectSide = "books";
+      else if (recomputed.booksHead === recomputed.expectedHead && recomputed.gstr2aHead !== recomputed.expectedHead) recomputed.incorrectSide = "gstr2a";
+    }
+
+    CROSS_SHEET_WRONG_HEAD_FIELDS.forEach((field) => {
+      if (proposed[field] !== recomputed[field]) {
+        disagreements.push({ field, proposed: proposed[field], recomputed: recomputed[field] });
+      }
+    });
+
+    return { gstin: proposed.gstin, identifier: proposed.identifier, status: disagreements.length === 0 ? "verified" : "disagreement", disagreements };
+  });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     verifyVendorReconciliation,
@@ -492,5 +717,9 @@ if (typeof module !== "undefined" && module.exports) {
     verifyRateMismatchFindings,
     verifyRateMismatchBySource,
     normalizeRatePercentIndependent,
+    verifyWrongHeadFindings,
+    verifyCrossSheetWrongHeadFindings,
+    actualTaxHeadIndependent,
+    expectedTaxHeadIndependent,
   };
 }

@@ -36,6 +36,18 @@
  *       all (a false negative -- the detector silently missed it) is
  *       caught as "missing_from_flagged".
  *
+ * Also proves the Phase 4 Wrong Head checks (single-sheet + cross-sheet):
+ *   12. Against the REAL single-sheet detector's own genuine flagged
+ *       rows, the verifier agrees -- zero false positives.
+ *   13. A single-sheet row that genuinely warrants a flag but was never
+ *       flagged at all is caught as "missing_from_flagged".
+ *   14. Against the REAL cross-sheet detector's own genuine paired
+ *       finding, the verifier agrees -- zero false positives.
+ *   15. A cross-sheet finding whose claimed rowIndex on one side points
+ *       at the WRONG row (a different GSTIN entirely) is caught via the
+ *       row-identity check.
+ *   16. A corrupted claimed incorrectSide is caught.
+ *
  * All data is synthetic/fictional — made-up vendor names and GSTINs
  * constructed purely to satisfy the legal GSTIN format (see gstin.js),
  * not sourced from any real company or real file.
@@ -48,6 +60,8 @@ const { recognizeGstRole } = require("./gst-role-recognizer.js");
 const { reconcileGstr2aVsBooks } = require("./gstr2a-vs-books-reconciler.js");
 const { findDuplicateInvoices } = require("./duplicate-invoice-detector.js");
 const { detectRateMismatch } = require("./rate-mismatch-detector.js");
+const { detectWrongHead } = require("./wrong-head-detector.js");
+const { detectCrossSheetWrongHead } = require("./cross-sheet-wrong-head-detector.js");
 const {
   verifyVendorReconciliation,
   independentlyAggregateByGstin,
@@ -60,6 +74,10 @@ const {
   verifyRateMismatchFindings,
   verifyRateMismatchBySource,
   normalizeRatePercentIndependent,
+  verifyWrongHeadFindings,
+  verifyCrossSheetWrongHeadFindings,
+  actualTaxHeadIndependent,
+  expectedTaxHeadIndependent,
 } = require("./finding-verifier.js");
 
 let failures = 0;
@@ -433,6 +451,164 @@ function runRateMismatchHelpers() {
   console.log("");
 }
 
+// Fictional GSTINs for Wrong Head fixtures, mirroring wrong-head-
+// detector-test.js's/cross-sheet-wrong-head-detector-test.js's own.
+const GSTIN_WH_INTERSTATE = "37ZZAPL5432Q1Z9"; // Andhra Pradesh (37)
+const GSTIN_WH_INTRASTATE = "36ZZAPL7788Q1ZO"; // Telangana (36)
+
+const WRONG_HEAD_COLUMNS = { gstin: 0, invoiceNumber: 1, placeOfSupply: 2, igst: 3, cgst: 4, sgst: 5, taxableValue: null };
+const WRONG_HEAD_HEADER_ROW = ["GSTIN", "Invoice No", "Place of Supply", "IGST", "CGST", "SGST"];
+
+function buildWrongHeadSourceInput(rows) {
+  return { values: [WRONG_HEAD_HEADER_ROW, ...rows], headerRowIndex: 0, columns: WRONG_HEAD_COLUMNS };
+}
+
+function runWrongHeadNoFalsePositives() {
+  console.log("-- Wrong Head (single-sheet): no false positives against the REAL detector's own genuine flagged rows --\n");
+
+  const sourceInput = buildWrongHeadSourceInput([
+    [GSTIN_WH_INTRASTATE, "INV-1", "Telangana", 0, 900, 900], // correct: same state -> CGST+SGST
+    [GSTIN_WH_INTRASTATE, "INV-2", "Telangana", 1800, 0, 0], // WRONG: same state but charged IGST
+  ]);
+  const detected = detectWrongHead(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  assert(detected.flagged.length === 1, "sanity check: the real detector flags exactly the genuinely wrong row");
+
+  const verification = verifyWrongHeadFindings(sourceInput, detected.flagged);
+  assert(verification.totalChecked === 1, "one flagged row checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the detector's own correct flag");
+  assert(verification.results[0].status === "verified", "the individual result reports 'verified'");
+
+  console.log("");
+}
+
+function runWrongHeadCatchesFalseNegative() {
+  console.log("-- Wrong Head (single-sheet): catches a genuinely-wrong row that was never flagged at all --\n");
+
+  const sourceInput = buildWrongHeadSourceInput([
+    [GSTIN_WH_INTRASTATE, "INV-1", "Telangana", 0, 900, 900], // correct
+    [GSTIN_WH_INTRASTATE, "INV-2", "Telangana", 1800, 0, 0], // genuinely wrong
+  ]);
+
+  // Simulate the detector silently missing row 1 -- pass an empty
+  // flagged list even though row 1 is a real wrong-head case.
+  const verification = verifyWrongHeadFindings(sourceInput, []);
+  assert(verification.disagreementCount === 1, "the silently-missed row is caught");
+  const missed = verification.results.find((r) => r.rowIndex === 1);
+  assert(!!missed, "the missed row's rowIndex (1) is identified");
+  assert(missed.disagreements[0].field === "missing_from_flagged", "flagged specifically as missing_from_flagged");
+  assert(missed.disagreements[0].recomputed.issue === "wrong_head", "the recomputed issue type (wrong_head, not mixed_tax_heads) is reported");
+
+  console.log("");
+}
+
+function runWrongHeadCatchesCorruptedField() {
+  console.log("-- Wrong Head (single-sheet): catches a corrupted proposed field on an already-flagged row --\n");
+
+  const sourceInput = buildWrongHeadSourceInput([[GSTIN_WH_INTRASTATE, "INV-2", "Telangana", 1800, 0, 0]]);
+  const detected = detectWrongHead(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  const realFlag = detected.flagged[0];
+
+  // Simulate a bug: the proposed expected head is reported as "igst"
+  // instead of the real "cgst_sgst" (same-state supplier/POS).
+  const corrupted = { ...realFlag, expected: "igst" };
+
+  const verification = verifyWrongHeadFindings(sourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the corrupted row is flagged");
+  const disagreement = verification.results[0].disagreements.find((d) => d.field === "expected");
+  assert(!!disagreement && disagreement.proposed === "igst" && disagreement.recomputed === "cgst_sgst", "reports both the wrong proposed expected head and the correctly recomputed one");
+
+  console.log("");
+}
+
+const CROSS_WH_GSTR2A_HEADER = ["GSTIN", "Invoice Number", "IGST", "CGST", "SGST", "Taxable Value", "Place of Supply"];
+const CROSS_WH_GSTR2A_COLUMNS = { gstin: 0, invoiceNumber: 1, voucherNumber: null, igst: 2, cgst: 3, sgst: 4, taxableValue: 5, placeOfSupply: 6 };
+const CROSS_WH_BOOKS_HEADER = ["GSTIN", "Voucher No.", "IGST", "CGST", "SGST", "Taxable Value"];
+const CROSS_WH_BOOKS_COLUMNS = { gstin: 0, invoiceNumber: null, voucherNumber: 1, igst: 2, cgst: 3, sgst: 4, taxableValue: 5, placeOfSupply: null };
+
+function buildCrossWhGstr2aInput(rows) {
+  return { values: [CROSS_WH_GSTR2A_HEADER, ...rows], headerRowIndex: 0, columns: CROSS_WH_GSTR2A_COLUMNS };
+}
+function buildCrossWhBooksInput(rows) {
+  return { values: [CROSS_WH_BOOKS_HEADER, ...rows], headerRowIndex: 0, columns: CROSS_WH_BOOKS_COLUMNS };
+}
+
+function runCrossSheetWrongHeadNoFalsePositives() {
+  console.log("-- Wrong Head (cross-sheet): no false positives against the REAL detector's own genuine finding --\n");
+
+  // Interstate supplier, POS Telangana -> different states -> IGST
+  // expected; 2A correctly charges IGST, Books WRONGLY charges CGST+SGST
+  // for the same invoice.
+  const gstr2aSourceInput = buildCrossWhGstr2aInput([[GSTIN_WH_INTERSTATE, "INV-001", 1000, 0, 0, 10000, "Telangana"]]);
+  const booksSourceInput = buildCrossWhBooksInput([[GSTIN_WH_INTERSTATE, "INV-001", 0, 500, 500, 10000]]);
+
+  const detected = detectCrossSheetWrongHead(gstr2aSourceInput, booksSourceInput);
+  assert(detected.flagged.length === 1, "sanity check: the real detector flags exactly the genuine cross-sheet mismatch");
+
+  const verification = verifyCrossSheetWrongHeadFindings(gstr2aSourceInput, booksSourceInput, detected.flagged);
+  assert(verification.totalChecked === 1, "one finding checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the detector's own correct finding");
+  assert(verification.results[0].status === "verified", "the individual result reports 'verified'");
+
+  console.log("");
+}
+
+function runCrossSheetWrongHeadCatchesWrongRowIndex() {
+  console.log("-- Wrong Head (cross-sheet): catches a claimed rowIndex pointing at the WRONG row --\n");
+
+  const gstr2aSourceInput = buildCrossWhGstr2aInput([[GSTIN_WH_INTERSTATE, "INV-001", 1000, 0, 0, 10000, "Telangana"]]);
+  const booksSourceInput = buildCrossWhBooksInput([
+    [GSTIN_WH_INTERSTATE, "INV-001", 0, 500, 500, 10000], // rowIndex 0 -- the real match
+    [GSTIN_WH_INTRASTATE, "INV-999", 0, 100, 100, 5000], // rowIndex 1 -- a completely different invoice/GSTIN
+  ]);
+
+  const detected = detectCrossSheetWrongHead(gstr2aSourceInput, booksSourceInput);
+  const realFlag = detected.flagged[0];
+
+  // Simulate a bug: booksRowIndex corrupted to point at row 1 (a
+  // different GSTIN entirely) instead of the real row 0.
+  const corrupted = { ...realFlag, booksRowIndex: 1 };
+
+  const verification = verifyCrossSheetWrongHeadFindings(gstr2aSourceInput, booksSourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the corrupted pairing is flagged");
+  const gstinDisagreement = verification.results[0].disagreements.find((d) => d.field === "books.gstin");
+  assert(!!gstinDisagreement && gstinDisagreement.proposed === GSTIN_WH_INTERSTATE && gstinDisagreement.recomputed === GSTIN_WH_INTRASTATE, "flags that the claimed Books row doesn't actually carry the claimed GSTIN");
+
+  console.log("");
+}
+
+function runCrossSheetWrongHeadCatchesCorruptedIncorrectSide() {
+  console.log("-- Wrong Head (cross-sheet): catches a corrupted claimed incorrectSide --\n");
+
+  const gstr2aSourceInput = buildCrossWhGstr2aInput([[GSTIN_WH_INTERSTATE, "INV-001", 1000, 0, 0, 10000, "Telangana"]]);
+  const booksSourceInput = buildCrossWhBooksInput([[GSTIN_WH_INTERSTATE, "INV-001", 0, 500, 500, 10000]]);
+
+  const detected = detectCrossSheetWrongHead(gstr2aSourceInput, booksSourceInput);
+  const realFlag = detected.flagged[0];
+  assert(realFlag.incorrectSide === "books", "sanity check: 2A charged the correct head (IGST), Books is the incorrect side");
+
+  const corrupted = { ...realFlag, incorrectSide: "gstr2a" };
+  const verification = verifyCrossSheetWrongHeadFindings(gstr2aSourceInput, booksSourceInput, [corrupted]);
+  assert(verification.disagreementCount === 1, "the corrupted claim is flagged");
+  const disagreement = verification.results[0].disagreements.find((d) => d.field === "incorrectSide");
+  assert(!!disagreement && disagreement.proposed === "gstr2a" && disagreement.recomputed === "books", "reports both the wrong proposed side and the correctly recomputed one");
+
+  console.log("");
+}
+
+function runWrongHeadHelpers() {
+  console.log("-- Wrong Head independent helpers --\n");
+
+  assert(actualTaxHeadIndependent(1800, 0, 0) === "igst", "IGST-only row classifies as igst");
+  assert(actualTaxHeadIndependent(0, 900, 900) === "cgst_sgst", "CGST+SGST row classifies as cgst_sgst");
+  assert(actualTaxHeadIndependent(1800, 900, 900) === "mixed", "both IGST and CGST/SGST populated classifies as mixed");
+  assert(actualTaxHeadIndependent(0, 0, 0) === "none", "nothing charged classifies as none");
+  assert(expectedTaxHeadIndependent("27", "27") === "cgst_sgst", "same supplier/POS state code expects cgst_sgst");
+  assert(expectedTaxHeadIndependent("27", "07") === "igst", "different supplier/POS state codes expect igst");
+  assert(expectedTaxHeadIndependent(null, "07") === null, "can't judge without both state codes resolved");
+
+  console.log("");
+}
+
 function run() {
   runNoFalsePositives();
   runCatchesCorruptedAmount();
@@ -450,6 +626,13 @@ function run() {
   runRateMismatchCatchesFalseNegative();
   runRateMismatchBySourceCombinesSheets();
   runRateMismatchHelpers();
+  runWrongHeadNoFalsePositives();
+  runWrongHeadCatchesFalseNegative();
+  runWrongHeadCatchesCorruptedField();
+  runCrossSheetWrongHeadNoFalsePositives();
+  runCrossSheetWrongHeadCatchesWrongRowIndex();
+  runCrossSheetWrongHeadCatchesCorruptedIncorrectSide();
+  runWrongHeadHelpers();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

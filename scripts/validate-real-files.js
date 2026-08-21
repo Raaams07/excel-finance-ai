@@ -253,6 +253,28 @@ async function runPass2(label, pass1Result, seededStores) {
       .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} row ${r.rowIndex} (${r.sheetName}) -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
   }
 
+  // Phase 4: independent recheck of both Wrong Head detectors
+  // (single-sheet, always on 2A; cross-sheet, 2A vs Books pairing).
+  const whv = proposal.wrongHeadVerification;
+  if (whv.disagreementCount === 0) {
+    console.log(`  Wrong Head (single-sheet) verification: OK -- 0 disagreements across ${whv.totalChecked} row(s)`);
+  } else {
+    console.log(`  Wrong Head (single-sheet) verification: ${whv.disagreementCount} DISAGREEMENT(S) across ${whv.totalChecked} row(s) -- investigate:`);
+    whv.results
+      .filter((r) => r.status === "disagreement")
+      .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} row ${r.rowIndex} -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
+  }
+
+  const cwhv = proposal.crossSheetWrongHeadVerification;
+  if (cwhv.disagreementCount === 0) {
+    console.log(`  Wrong Head (cross-sheet) verification: OK -- 0 disagreements across ${cwhv.totalChecked} finding(s)`);
+  } else {
+    console.log(`  Wrong Head (cross-sheet) verification: ${cwhv.disagreementCount} DISAGREEMENT(S) across ${cwhv.totalChecked} finding(s) -- investigate:`);
+    cwhv.results
+      .filter((r) => r.status === "disagreement")
+      .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
+  }
+
   if (label === "Basai Steel Traders Apr-Aug") {
     const diff = Math.abs(summary.totalTaxPerBooks - APR_AUG_EXPECTED_BOOKS_TOTAL);
     if (diff < 1) {

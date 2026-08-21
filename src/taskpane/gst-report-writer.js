@@ -629,10 +629,23 @@ const VERIFICATION_FIELD_LABELS = {
   difference: "Difference",
   missing_from_flagged: "Row exceeds tolerance but was never flagged",
   rowIndex: "Row Reference",
+  expected: "Expected Tax Head",
+  actual: "Actual Tax Head",
+  supplierStateCode: "Supplier State Code",
+  placeOfSupplyStateCode: "Place of Supply State Code",
+  issue: "Issue Type",
+  "gstr2a.gstin": "2A GSTIN",
+  "books.gstin": "Books GSTIN",
+  gstr2aHead: "2A Tax Head",
+  booksHead: "Books Tax Head",
+  expectedHead: "Expected Tax Head",
+  incorrectSide: "Incorrect Side",
 };
 
 const VENDOR_MISMATCH_FINDING_TYPE = "Vendor Mismatch";
 const RATE_MISMATCH_FINDING_TYPE_PREFIX = "Rate Mismatch";
+const WRONG_HEAD_FINDING_TYPE = "Wrong Head (single-sheet)";
+const CROSS_SHEET_WRONG_HEAD_FINDING_TYPE = "Wrong Head (cross-sheet)";
 
 // One row per (GSTIN, disagreeing field) — flattened rather than one row
 // per GSTIN, since a genuine bug could disagree on several fields for the
@@ -700,15 +713,60 @@ function rateMismatchVerificationFlagRows(rateMismatchVerification) {
   return rows;
 }
 
-async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, rateMismatchVerification, sheetNames) {
+// One row per (flagged row, disagreeing field) — wrongHeadVerification
+// comes from finding-verifier.js's verifyWrongHeadFindings() (single-
+// sheet check, always on 2A).
+function wrongHeadVerificationFlagRows(wrongHeadVerification) {
+  const rows = [];
+  wrongHeadVerification.results.forEach((r) => {
+    if (r.status !== "disagreement") return;
+    const gstinLabel = r.gstin || "(row " + r.rowIndex + ")";
+    r.disagreements.forEach((d) => {
+      if (d.field === "missing_from_flagged") {
+        rows.push([
+          gstinLabel,
+          WRONG_HEAD_FINDING_TYPE,
+          VERIFICATION_FIELD_LABELS.missing_from_flagged,
+          "(not flagged)",
+          "issue " + d.recomputed.issue + ", expected " + d.recomputed.expected + ", actual " + d.recomputed.actual,
+        ]);
+      } else {
+        rows.push([gstinLabel, WRONG_HEAD_FINDING_TYPE, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+      }
+    });
+  });
+  return rows;
+}
+
+// One row per (paired finding, disagreeing field) —
+// crossSheetWrongHeadVerification comes from finding-verifier.js's
+// verifyCrossSheetWrongHeadFindings(). No false-negative scan here (see
+// finding-verifier.js's own docstring, Phase 4 section, for why the
+// invoice-pairing step itself isn't re-run), so every row here comes
+// from a claim the detector already made about a specific pair of rows.
+function crossSheetWrongHeadVerificationFlagRows(crossSheetWrongHeadVerification) {
+  const rows = [];
+  crossSheetWrongHeadVerification.results.forEach((r) => {
+    if (r.status !== "disagreement") return;
+    const gstinLabel = r.gstin || "(unknown GSTIN)";
+    r.disagreements.forEach((d) => {
+      rows.push([gstinLabel, CROSS_SHEET_WRONG_HEAD_FINDING_TYPE, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+    });
+  });
+  return rows;
+}
+
+async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, rateMismatchVerification, wrongHeadVerification, crossSheetWrongHeadVerification, sheetNames) {
   const explanation = [
-    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch'), duplicate-invoice clusters ('GST - Duplicate Invoices'), and the rate-mismatch sanity check ('GST - Rate Mismatch').",
-    "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN, a date spread, a match status) — investigate before trusting either side.",
+    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch'), duplicate-invoice clusters ('GST - Duplicate Invoices'), the rate-mismatch sanity check ('GST - Rate Mismatch'), and both Wrong Head checks ('GST - Wrong Head').",
+    "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN, a date spread, a match status, a tax head) — investigate before trusting either side.",
     "Not auto-resolved — MENTOR does not decide which side is right.",
   ];
   const rows = verificationFlagRows(vendorVerification)
     .concat(duplicateClusterVerificationFlagRows(duplicateVerification))
-    .concat(rateMismatchVerificationFlagRows(rateMismatchVerification));
+    .concat(rateMismatchVerificationFlagRows(rateMismatchVerification))
+    .concat(wrongHeadVerificationFlagRows(wrongHeadVerification))
+    .concat(crossSheetWrongHeadVerificationFlagRows(crossSheetWrongHeadVerification));
   const result = await writeReportSheet(context, "GST - Verification Flags", explanation, VERIFICATION_FLAGS_HEADERS, rows, VERIFICATION_FLAGS_KEY_COLUMNS, VERIFICATION_FLAGS_RUPEE_COLUMNS);
   const itemMeta = rows.map((row, i) => ({ rowSpanStart: i, ...topIssueFromVerificationFlagRow(row) }));
   return attachTopIssueCandidates(result, "GST - Verification Flags", itemMeta);
@@ -1321,7 +1379,15 @@ async function writeGstReconciliationReport(context, data) {
     await writeIneligibleItcSheet(context, data.itcBySource, materialityThreshold),
     await writeDuplicateInvoicesSheet(context, data.dupBySource),
     await writeRateMismatchSheet(context, data.rateMismatchBySource || []),
-    await writeVerificationFlagsSheet(context, data.vendorVerification, data.duplicateVerification, data.rateMismatchVerification, data.sheetNames),
+    await writeVerificationFlagsSheet(
+      context,
+      data.vendorVerification,
+      data.duplicateVerification,
+      data.rateMismatchVerification,
+      data.wrongHeadVerification,
+      data.crossSheetWrongHeadVerification,
+      data.sheetNames
+    ),
   ];
   await writeSummarySheet(context, summary, data.sheetNames, materialityThreshold); // no row-level identity — not part of review-note preservation or Top Issues
   await context.sync();

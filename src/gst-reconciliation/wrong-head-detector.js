@@ -109,5 +109,5 @@ function detectWrongHead(values, headerRowIndex, columns) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { detectWrongHead, actualTaxHead };
+  module.exports = { detectWrongHead, actualTaxHead, TOLERANCE };
 }

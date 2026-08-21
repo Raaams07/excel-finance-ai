@@ -244,6 +244,16 @@ function runTests() {
   const missingFromFlagged = topIssueFromVerificationFlagRow(missingFromFlaggedRow);
   assert(missingFromFlagged.amount === 0, "a missing-from-flagged row (both sides are text) reports amount 0, same treatment as the other text-only disagreement kinds");
 
+  const wrongHeadFlagRow = ["27ABCDE1234F1Z5", "Wrong Head (single-sheet)", "Expected Tax Head", "igst", "cgst_sgst"];
+  const wrongHeadFlag = topIssueFromVerificationFlagRow(wrongHeadFlagRow);
+  assert(wrongHeadFlag.amount === 0, "a tax-head disagreement (both sides are text labels, not numbers) reports amount 0");
+  assert(wrongHeadFlag.reason.indexOf("Wrong Head (single-sheet)") !== -1, "reason distinguishes the single-sheet Wrong Head finding type");
+
+  const crossSheetWrongHeadFlagRow = ["27ABCDE1234F1Z5", "Wrong Head (cross-sheet)", "Incorrect Side", "gstr2a", "books"];
+  const crossSheetWrongHeadFlag = topIssueFromVerificationFlagRow(crossSheetWrongHeadFlagRow);
+  assert(crossSheetWrongHeadFlag.amount === 0, "an incorrectSide disagreement also reports amount 0");
+  assert(crossSheetWrongHeadFlag.reason.indexOf("Wrong Head (cross-sheet)") !== -1, "reason distinguishes the cross-sheet Wrong Head finding type from the single-sheet one");
+
   console.log("");
 }
 
