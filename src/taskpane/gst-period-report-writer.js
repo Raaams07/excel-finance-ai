@@ -70,6 +70,7 @@
  */
 
 const { writeReportSheet } = require("./gst-report-writer.js");
+const { RECONCILIATION_REASONS } = require("../gst-reconciliation/reconciliation-reason-list.js");
 
 const GST_PERIOD_REPORT_SHEET_NAMES = ["GST Period - Differences", "GST Period - Spillover", "GST Period - RCM"];
 
@@ -113,6 +114,11 @@ const DIFFERENCES_EXPLANATION = [
   "GST Period - Differences — every month where a GSTR-1 vs GSTR-3B, GSTR-1 vs Books, or GSTR-3B vs Books comparison for one tax head falls outside ordinary rounding tolerance (see gst-period-reconciliation.js: max(₹25, 0.01% of the larger side) — measured directly against real data, not the coarser line-item-grain 1% figure used elsewhere in this codebase, which was found too loose at this monthly-aggregate grain).",
   "Each pair cites a different underlying obligation (CGST Act Section 37 for GSTR-1, Section 39 for GSTR-3B, Section 35 for books/records) — see the Legal Basis column on each row for the specific citation.",
   "The Rule 88C column additionally flags GSTR-1-vs-GSTR-3B months where GSTR-1's declared liability exceeds GSTR-3B's by more than the lower of ₹1,00,000 or 20% of the GSTR-3B liability (CGST Rules Rule 88C / Form DRC-01B) — a separate, stricter, DIRECTIONAL compliance threshold on top of ordinary tolerance; the GST portal's own system may already have issued an automated intimation for a flagged month.",
+  // Same shared reason vocabulary as the 2A-vs-Books Mismatch sheet's
+  // point-and-explain panel (reconciliation-reason-list.js) — a
+  // period-level tax-total gap is the same kind of two-sided comparison
+  // gap, so the same full set of causes is plausible here too.
+  "Possible reasons a flagged month differs: " + Object.values(RECONCILIATION_REASONS).join("; ") + ".",
   "This is a list for review, not a determination that anything is wrong — confirm each item with the client before treating it as an error.",
 ];
 
@@ -175,6 +181,7 @@ async function writeGstPeriodReconciliationReport(context, data) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     GST_PERIOD_REPORT_SHEET_NAMES,
+    DIFFERENCES_EXPLANATION,
     DIFFERENCES_HEADERS,
     SPILLOVER_HEADERS,
     RCM_HEADERS,

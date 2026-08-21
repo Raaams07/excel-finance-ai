@@ -1,6 +1,7 @@
 /* global Excel */
 
 const { isConfirmedDuplicateMatch } = require("../gst-reconciliation/duplicate-invoice-detector.js");
+const { RECONCILIATION_REASONS } = require("../gst-reconciliation/reconciliation-reason-list.js");
 
 /*
  * gst-report-writer.js
@@ -1313,6 +1314,16 @@ function explainVendorRow(row) {
     ruleLabel: "Mismatch",
     whichRuleFired: "GSTIN " + gstin + " — 2A and Books tax totals differ (Diff IGST=" + diffIgst + ", CGST=" + diffCgst + ", SGST=" + diffSgst + ").",
     legalCitation: "Match is determined on IGST/CGST/SGST only, not Taxable Value — see gstr2a-vs-books-reconciler.js's docstring for why.",
+    // A vendor-level tax-total gap can plausibly come from any of these --
+    // no single one can be assumed without checking the underlying invoices.
+    possibleReasons: [
+      RECONCILIATION_REASONS.TIMING,
+      RECONCILIATION_REASONS.CREDIT_DEBIT_NOTE,
+      RECONCILIATION_REASONS.CLASSIFICATION_ERROR,
+      RECONCILIATION_REASONS.DUPLICATE_ENTRY,
+      RECONCILIATION_REASONS.MISSING_INVOICE,
+      RECONCILIATION_REASONS.DATA_ENTRY_ERROR,
+    ],
   };
 }
 
@@ -1322,17 +1333,25 @@ function explainVendorRow(row) {
 // Number), not vendor-level GSTIN presence.
 function explainExtraInvoiceRow(row, kind) {
   const gstin = row[0], identifier = row[1];
+  // An invoice present on only one side is plausibly timing (not filed/
+  // booked yet), a missing/unreported invoice, or filed under a different
+  // GSTIN/invoice number (classification error) -- credit/debit-note and
+  // duplicate-entry causes don't fit a single-sided PRESENCE gap the same
+  // way they fit an amount gap, so they're left out of this rule's subset.
+  const possibleReasons = [RECONCILIATION_REASONS.TIMING, RECONCILIATION_REASONS.MISSING_INVOICE, RECONCILIATION_REASONS.CLASSIFICATION_ERROR];
   if (kind === "extraInBooks") {
     return {
       ruleLabel: "Extra in Books",
       whichRuleFired: "Invoice " + identifier + " (GSTIN " + gstin + ") appears in Books but not in 2A — the supplier may not have filed this invoice yet, or filed it under a different GSTIN/invoice number.",
       legalCitation: "ITC eligibility requires the credit to be reflected in GSTR-2B — not GSTR-2A — per CGST Act Section 16(2)(aa) / Rule 36(4). 2A is a live tracking view; 2B is the auto-generated monthly statement that actually gates what can currently be claimed.",
+      possibleReasons,
     };
   }
   return {
     ruleLabel: "Extra in 2A",
     whichRuleFired: "Invoice " + identifier + " (GSTIN " + gstin + ") appears in 2A but not in Books — not yet booked, filed under a different GSTIN/invoice number, or not this taxpayer's purchase.",
     legalCitation: "Claiming credit the books don't independently support risks a later reversal (CGST Act Section 16).",
+    possibleReasons,
   };
 }
 
@@ -1343,6 +1362,10 @@ function explainPossibleMatchRow(row) {
     ruleLabel: "Possible Match — needs review",
     whichRuleFired: "GSTIN " + gstin + " — 2A '" + gstr2aId + "' and Books '" + booksId + "' could not be matched by invoice number (" + reason + "), but taxable value/tax and date (same month) agree.",
     legalCitation: "Not a confirmed match — confirm this is genuinely the same invoice before treating it as supportable (CGST Act Section 16 requires the credit to actually correspond to a real, identifiable invoice).",
+    // Amount/date already agree, so the ONLY thing standing between this
+    // and a confirmed match is the invoice/voucher number itself -- the
+    // plausible reasons narrow to how THAT could have come out different.
+    possibleReasons: [RECONCILIATION_REASONS.CLASSIFICATION_ERROR, RECONCILIATION_REASONS.DATA_ENTRY_ERROR],
   };
 }
 
@@ -1411,8 +1434,12 @@ function explainRateMismatchRow(row) {
   const ratePercent = row[5], expectedTax = row[6], actualTax = row[7], difference = row[8];
   return {
     ruleLabel: "Rate Mismatch (sanity-check backstop)",
-    whichRuleFired: "At " + ratePercent + "%, expected tax ~₹" + expectedTax + " but the resolved tax columns total ₹" + actualTax + " (difference ₹" + difference + ") — possible wrong column pick or data entry error.",
+    whichRuleFired: "At " + ratePercent + "%, expected tax ~₹" + expectedTax + " but the resolved tax columns total ₹" + actualTax + " (difference ₹" + difference + ").",
     legalCitation: "Rate is a mandatory particular of a tax invoice (CGST Rule 46(m)) — a mismatch here doesn't itself change eligibility, but signals the underlying figures may not be what they appear to be.",
+    // A single-row rate-vs-tax gap on ONE side, not a two-sided
+    // comparison -- timing/credit-note/duplicate/missing-invoice don't
+    // apply here the way they do to a cross-sheet total gap.
+    possibleReasons: [RECONCILIATION_REASONS.CLASSIFICATION_ERROR, RECONCILIATION_REASONS.DATA_ENTRY_ERROR],
   };
 }
 
@@ -2018,6 +2045,12 @@ if (typeof module !== "undefined" && module.exports) {
     GST_SUMMARY_ROW_TRACEABILITY,
     buildStepTwoTotals,
     explainGstRow,
+    // Exported for the reason-list consistency test (gst-report-writer-
+    // explain-reasons-test.js) — pure, no Excel dependency.
+    explainVendorRow,
+    explainExtraInvoiceRow,
+    explainPossibleMatchRow,
+    explainRateMismatchRow,
     appendIneligibleItcVendorSuggestions,
     ITC_SUGGESTIONS_MARKER,
     appendReportSectionWithReview,

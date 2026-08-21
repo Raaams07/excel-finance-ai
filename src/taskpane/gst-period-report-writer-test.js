@@ -23,6 +23,7 @@
 const fs = require("fs");
 const path = require("path");
 const {
+  DIFFERENCES_EXPLANATION,
   DIFFERENCES_HEADERS,
   SPILLOVER_HEADERS,
   RCM_HEADERS,
@@ -32,6 +33,7 @@ const {
 } = require("./gst-period-report-writer.js");
 const { buildPeriodFindings, buildRcmFindings } = require("../gst-reconciliation/gst-period-rules.js");
 const { readWorkbookSheets } = require("../sheet-classifier/xlsx-test-helper.js");
+const { RECONCILIATION_REASONS } = require("../gst-reconciliation/reconciliation-reason-list.js");
 
 const REAL_FILE = path.join(__dirname, "..", "demo-data", "GST Reco Sheeet up to Dec.xlsx");
 
@@ -112,9 +114,21 @@ function runRealFindings() {
   console.log("");
 }
 
+function runSharedReasonList() {
+  console.log("-- Differences sheet explanation draws from the SAME shared reason list as the 2A-vs-Books explain panel --\n");
+
+  const explanationText = DIFFERENCES_EXPLANATION.join(" ");
+  Object.values(RECONCILIATION_REASONS).forEach((reason) => {
+    assert(explanationText.includes(reason), `Differences sheet explanation includes the canonical reason verbatim: "${reason}"`);
+  });
+
+  console.log("");
+}
+
 function run() {
   runSyntheticRowShapes();
   runRealFindings();
+  runSharedReasonList();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

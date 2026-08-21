@@ -496,6 +496,17 @@ function mentorRenderGstExplainHtml(explanation) {
   html += "<strong class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;color:var(--ink);\">" + mentorGstEscapeHtml(explanation.ruleLabel) + "</strong><br/>";
   html += "<span style=\"font-family:'Inter','Segoe UI',sans-serif;\">" + mentorGstEscapeHtml(explanation.whichRuleFired) + "</span><br/>";
   html += "<div style=\"font-family:'Inter','Segoe UI',sans-serif;margin-top:4px;color:var(--ink-soft);\">" + mentorGstEscapeHtml(explanation.legalCitation) + "</div>";
+  // possibleReasons: a rule-specific subset of reconciliation-reason-
+  // list.js's shared vocabulary (see that file for why one shared list) --
+  // absent entirely for rules that aren't a "why might these differ"
+  // comparison (RCM, Ineligible ITC, Duplicate Invoices, Wrong Head).
+  if (explanation.possibleReasons && explanation.possibleReasons.length > 0) {
+    html += "<div style=\"font-family:'Inter','Segoe UI',sans-serif;margin-top:6px;color:var(--ink-soft);\">Possible reasons:<ul style='margin:2px 0 0 0;padding-left:16px;'>";
+    explanation.possibleReasons.forEach((reason) => {
+      html += "<li>" + mentorGstEscapeHtml(reason) + "</li>";
+    });
+    html += "</ul></div>";
+  }
   // Reviewer Status/Note only applies to a flagged row on one of the 8 rule
   // sheets — every caller there always passes real strings (possibly
   // empty), even when blank. A caller with no concept of "reviewer" at all
