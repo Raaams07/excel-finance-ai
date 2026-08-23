@@ -27,6 +27,21 @@
  *      insensitively -- and a category with zero matches after filtering
  *      doesn't appear in the output at all.
  *
+ * Also proves buildGstReportWriterData() carries every field
+ * writeGstReconciliationReport() (gst-report-writer.js) actually reads --
+ * the regression guard for a real production bug: five separate commits
+ * added six verification fields (vendorVerification,
+ * duplicateVerification, rateMismatchVerification, wrongHeadVerification,
+ * crossSheetWrongHeadVerification, rcmVerification) to
+ * mentorComputeGstReconciliation()'s own return object and to
+ * writeGstReconciliationReport()'s own reads, but the inline object
+ * literal that used to sit at the ONE call site (inside Excel.run, so
+ * untestable in isolation) was never updated to forward them --
+ * writeVerificationFlagsSheet() got undefined for all six and crashed on
+ * `.results` the first time a real user generated the review sheets.
+ * Pulling that mapping into buildGstReportWriterData() makes the same
+ * class of gap fail this test, not just surface live in front of a user.
+ *
  * All data is synthetic/fictional, constructed to exercise the grouping
  * and search rules — not sourced from any real company or real client
  * file.
@@ -36,6 +51,8 @@
 
 global.window = { localStorage: { getItem: () => null, setItem: () => {} } };
 
+const { extractSheetSignals } = require("../sheet-classifier/signal-extractor.js");
+const { recognizeGstRole } = require("../gst-reconciliation/gst-role-recognizer.js");
 const {
   groupTopIssuesByCategory,
   mentorGstIssueMatchesSearch,
@@ -43,6 +60,8 @@ const {
   mentorGstIsCategoryExpanded,
   mentorGstBuildExportHtml,
   mentorGstBuildExportFilename,
+  mentorComputeGstReconciliation,
+  buildGstReportWriterData,
 } = require("./mentor-gst-reconciliation-ui.js");
 
 let failures = 0;
@@ -224,6 +243,80 @@ function runExportHtmlBuilder() {
   console.log("");
 }
 
+// GSTIN_A matches exactly across both sides; GSTIN_B has a real
+// discrepancy -- just enough real content for mentorComputeGstReconciliation
+// to run its full pipeline (Step 1 + every Step 2 detector) and produce a
+// real, complete proposal object, the same shape a live scan builds.
+const REPORT_DATA_GSTIN_A = "29AAAPL2356Q1Z8";
+const REPORT_DATA_GSTIN_B = "27AAACT2727Q1ZW";
+
+function buildReportWriterTestProposal() {
+  const gstr2aValues = [
+    ["GSTIN of Supplier", "Trade/Legal Name", "Invoice Number", "Invoice Date", "Invoice Value", "Taxable Value", "Rate", "Integrated Tax", "Central Tax", "State/UT Tax", "Place of Supply"],
+    [REPORT_DATA_GSTIN_A, "Vendor A Pvt Ltd", "INV-001", "2026-05-01", 11800, 10000, 18, 0, 900, 900, "Karnataka"],
+    [REPORT_DATA_GSTIN_B, "Vendor B Enterprises", "INV-002", "2026-05-03", 23600, 20000, 18, 3600, 0, 0, "Maharashtra"],
+  ];
+  const booksValues = [
+    ["Date", "Particulars", "Voucher Number", "GSTIN", "Taxable Value", "IGST", "CGST", "SGST"],
+    ["2026-05-01", "Vendor A Pvt Ltd", "PV-101", REPORT_DATA_GSTIN_A, 10000, 0, 900, 900],
+    ["2026-05-03", "Vendor B Enterprises", "PV-102", REPORT_DATA_GSTIN_B, 20000, 3000, 0, 0], // deliberately understated vs 2A -- a real discrepancy
+  ];
+
+  const gstr2aSignals = extractSheetSignals("2A", gstr2aValues);
+  const booksSignals = extractSheetSignals("Books", booksValues);
+  const gstr2aRole = recognizeGstRole(gstr2aSignals, gstr2aValues, gstr2aSignals.headerRowIndex);
+  const booksRole = recognizeGstRole(booksSignals, booksValues, booksSignals.headerRowIndex);
+
+  const gstr2aSheet = { sheetName: "2A", result: { values: gstr2aValues, headerRowIndex: gstr2aSignals.headerRowIndex, columns: gstr2aRole.columns } };
+  const booksSheet = { sheetName: "Books", result: { values: booksValues, headerRowIndex: booksSignals.headerRowIndex, columns: booksRole.columns } };
+
+  return mentorComputeGstReconciliation(gstr2aSheet, booksSheet);
+}
+
+// Every field name gst-report-writer.js's writeGstReconciliationReport()
+// is actually known to read via `data.X` -- see that function's own body.
+// Kept as an explicit list here (not derived from buildGstReportWriterData
+// itself) so this test can't trivially pass just by mirroring whatever
+// buildGstReportWriterData happens to already do; it has to independently
+// name the same fields the real consumer needs.
+const GST_REPORT_WRITER_REQUIRED_FIELDS = [
+  "sheetNames",
+  "gstr2aHeaderRowIndex",
+  "booksHeaderRowIndex",
+  "comparisonSummary",
+  "invoiceLevelExtrasResult",
+  "wrongHeadResult",
+  "crossSheetWrongHeadResult",
+  "rcmBySource",
+  "itcBySource",
+  "dupBySource",
+  "rateMismatchBySource",
+  "vendorVerification",
+  "duplicateVerification",
+  "rateMismatchVerification",
+  "wrongHeadVerification",
+  "crossSheetWrongHeadVerification",
+  "rcmVerification",
+];
+
+function runBuildGstReportWriterDataCompleteness() {
+  console.log("-- buildGstReportWriterData: every field writeGstReconciliationReport needs is present, from a REAL proposal --\n");
+
+  const proposal = buildReportWriterTestProposal();
+  assert(proposal.vendorVerification && proposal.rcmVerification, "sanity check: the real proposal itself already carries the verification fields (mentorComputeGstReconciliation was never the bug)");
+
+  const data = buildGstReportWriterData(proposal);
+  GST_REPORT_WRITER_REQUIRED_FIELDS.forEach((field) => {
+    assert(data[field] !== undefined, `buildGstReportWriterData includes '${field}', not undefined -- this exact gap (a field present on the proposal but never forwarded) caused the real "Cannot read properties of undefined (reading 'results')" crash`);
+  });
+
+  ["vendorVerification", "duplicateVerification", "rateMismatchVerification", "wrongHeadVerification", "crossSheetWrongHeadVerification", "rcmVerification"].forEach((field) => {
+    assert(typeof data[field].results !== "undefined" && Array.isArray(data[field].results), `'${field}'.results is a real array (not undefined) -- the specific property writeVerificationFlagsSheet's row-builders read first and crashed on`);
+  });
+
+  console.log("");
+}
+
 function run() {
   runGroupingAndOrder();
   runNoCap();
@@ -233,6 +326,7 @@ function run() {
   runVerificationDisagreementPriority();
   runExportFilenameBuilder();
   runExportHtmlBuilder();
+  runBuildGstReportWriterDataCompleteness();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

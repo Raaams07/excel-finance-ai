@@ -454,6 +454,48 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
   };
 }
 
+// proposal: mentorComputeGstReconciliation()'s own return value -- builds
+// exactly the data shape writeGstReconciliationReport() (gst-report-
+// writer.js) reads via `data.X`. Pulled out into its own pure function,
+// rather than left as an inline object literal at the one call site
+// (window.mentorAcceptGstReconciliation, inside Excel.run), specifically
+// so it's unit-testable: a real production bug happened here — six
+// verification fields (vendorVerification, duplicateVerification,
+// rateMismatchVerification, wrongHeadVerification,
+// crossSheetWrongHeadVerification, rcmVerification) were added to
+// mentorComputeGstReconciliation()'s own return object and to
+// writeGstReconciliationReport()'s own reads across five separate
+// commits, but the inline object literal at the call site was never
+// updated to forward them — so writeVerificationFlagsSheet() received
+// undefined for all six and crashed with "Cannot read properties of
+// undefined (reading 'results')" the first time a real user generated
+// the review sheets after that work landed. Extracting this mapping into
+// its own function means mentor-gst-reconciliation-ui-test.js can now
+// assert every field writeGstReconciliationReport() needs is actually
+// present — the same class of gap fails a test next time, instead of
+// only surfacing live in front of a user.
+function buildGstReportWriterData(proposal) {
+  return {
+    sheetNames: proposal.sheetNames,
+    gstr2aHeaderRowIndex: proposal.gstr2aHeaderRowIndex,
+    booksHeaderRowIndex: proposal.booksHeaderRowIndex,
+    comparisonSummary: proposal.comparisonSummary,
+    invoiceLevelExtrasResult: proposal.invoiceLevelExtrasResult,
+    wrongHeadResult: proposal.wrongHeadResult,
+    crossSheetWrongHeadResult: proposal.crossSheetWrongHeadResult,
+    rcmBySource: proposal.rcmBySource,
+    itcBySource: proposal.itcBySource,
+    dupBySource: proposal.dupBySource,
+    rateMismatchBySource: proposal.rateMismatchBySource,
+    vendorVerification: proposal.vendorVerification,
+    duplicateVerification: proposal.duplicateVerification,
+    rateMismatchVerification: proposal.rateMismatchVerification,
+    wrongHeadVerification: proposal.wrongHeadVerification,
+    crossSheetWrongHeadVerification: proposal.crossSheetWrongHeadVerification,
+    rcmVerification: proposal.rcmVerification,
+  };
+}
+
 function mentorGstEscapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -1224,19 +1266,7 @@ window.mentorAcceptGstReconciliation = async function () {
     let topIssues = [];
     let materialityThreshold = 0;
     await Excel.run(async (context) => {
-      const result = await writeGstReconciliationReport(context, {
-        sheetNames: proposal.sheetNames,
-        gstr2aHeaderRowIndex: proposal.gstr2aHeaderRowIndex,
-        booksHeaderRowIndex: proposal.booksHeaderRowIndex,
-        comparisonSummary: proposal.comparisonSummary,
-        invoiceLevelExtrasResult: proposal.invoiceLevelExtrasResult,
-        wrongHeadResult: proposal.wrongHeadResult,
-        crossSheetWrongHeadResult: proposal.crossSheetWrongHeadResult,
-        rcmBySource: proposal.rcmBySource,
-        itcBySource: proposal.itcBySource,
-        dupBySource: proposal.dupBySource,
-        rateMismatchBySource: proposal.rateMismatchBySource,
-      });
+      const result = await writeGstReconciliationReport(context, buildGstReportWriterData(proposal));
       summary = result.summary;
       reviewPreservation = result.reviewPreservation;
       topIssues = result.topIssues;
@@ -1325,6 +1355,7 @@ if (typeof module !== "undefined" && module.exports) {
     mentorGstReconciliationInit,
     mentorScanForGstReconciliation,
     mentorComputeGstReconciliation,
+    buildGstReportWriterData,
     groupTopIssuesByCategory,
     mentorGstIssueMatchesSearch,
     MENTOR_GST_CATEGORY_ORDER,
