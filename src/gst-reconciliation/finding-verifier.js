@@ -61,7 +61,27 @@
  * The actual tax-head CLASSIFICATION (igst/cgst/sgst amounts -> a head
  * label) is independently reimplemented, same as every other phase.
  *
- * Other finding types (RCM, period reconciliation) are a
+ * Phase 5: RCM — rcm-detector.js's detectRcmForSheet() output, which
+ * combines two independent signals per row: the government's own
+ * Reverse Charge flag column (checked in priority, when present and
+ * recognizable), falling back to a keyword match against rcm-config.js's
+ * notified-category list, but ONLY on a field description-field.js has
+ * independently judged to genuinely describe what was purchased (not a
+ * vendor-name field in disguise — see that file's own docstring for how
+ * involved THAT statistical judgment is: constancy-per-GSTIN across
+ * repeat transactions). That genuineness judgment is a heuristic, same
+ * category as Phase 2's clustering and Phase 4's fuzzy pairing — NOT
+ * re-run here. Instead, the detector's OWN already-computed
+ * keywordFallbackAvailable flag is taken as a given precondition
+ * (scoping where the keyword-based check legitimately applies), while
+ * the flag-based signal (fully deterministic, no heuristic involved) and
+ * the keyword-scan-given-a-genuine-field (also fully deterministic — a
+ * plain priority-ordered substring scan over rcm-config.js's reference
+ * category list, reused directly rather than re-transcribed) are BOTH
+ * independently re-derived, including a false-negative scan across every
+ * row for each signal.
+ *
+ * Other finding types (period reconciliation) are a
  * later phase, not covered here yet.
  *
  * "Propose, don't auto-execute" applies here too, in a specific sense:
@@ -75,6 +95,7 @@ const { DEFAULT_AMOUNT_TOLERANCE } = require("./duplicate-invoice-detector.js");
 const { TOLERANCE_FLOOR: RATE_MISMATCH_TOLERANCE_FLOOR, TOLERANCE_PERCENT: RATE_MISMATCH_TOLERANCE_PERCENT } = require("./rate-mismatch-detector.js");
 const { TOLERANCE: WRONG_HEAD_TOLERANCE } = require("./wrong-head-detector.js");
 const { stateCodeFromGstin, extractStateCodeFromPlaceOfSupply } = require("./gst-state-codes.js");
+const { RCM_CATEGORIES } = require("./rcm-config.js");
 
 // Bug-catching tolerance for comparing the SAME figure computed two
 // different ways — not the business-policy noise tolerance (that's the
@@ -704,6 +725,163 @@ function verifyCrossSheetWrongHeadFindings(gstr2aInput, booksInput, flagged) {
   };
 }
 
+/* ============================================================
+   Phase 5: RCM
+   ============================================================ */
+
+const RCM_YES_VALUES = new Set(["y", "yes", "true", "1"]);
+const RCM_NO_VALUES = new Set(["n", "no", "false", "0"]);
+
+// Mirrors rcm-detector.js's normalizeFlag()/readReverseChargeFlag() rule
+// -- independently reimplemented, same reasoning as every other
+// *Independent helper in this file.
+function readReverseChargeFlagIndependent(row, columns) {
+  if (columns.reverseCharge === null || columns.reverseCharge === undefined) return null;
+  const raw = String(row[columns.reverseCharge] === null || row[columns.reverseCharge] === undefined ? "" : row[columns.reverseCharge]).trim().toLowerCase();
+  if (RCM_YES_VALUES.has(raw)) return true;
+  if (RCM_NO_VALUES.has(raw)) return false;
+  return null;
+}
+
+// Mirrors rcm-detector.js's supplierIsUnregistered() rule.
+function supplierIsUnregisteredIndependent(row, columns) {
+  if (columns.gstin === null || columns.gstin === undefined) return true;
+  const gstinRaw = row[columns.gstin];
+  return !gstinRaw || String(gstinRaw).trim() === "";
+}
+
+// Mirrors rcm-detector.js's matchRcmKeyword() rule -- a plain, fully
+// deterministic priority-ordered substring scan (NOT the statistical
+// "is this column a genuine description field" judgment, which is out
+// of scope -- see this file's own docstring, Phase 5 section). Reuses
+// RCM_CATEGORIES directly rather than re-transcribing it, same
+// reasoning as Phase 4 reusing the state-code reference table.
+function matchRcmKeywordIndependent(descriptionText, row, columns) {
+  if (!descriptionText) return null;
+  const text = String(descriptionText).toLowerCase();
+  for (const category of RCM_CATEGORIES) {
+    if (!category.keywords.some((kw) => text.includes(kw))) continue;
+    if (category.requiresUnregisteredSupplier && !supplierIsUnregisteredIndependent(row, columns)) continue;
+    return category;
+  }
+  return null;
+}
+
+// Mirrors rcm-detector.js's detectRcmForRow() priority order exactly:
+// the flag signal wins outright when present and recognizable (even an
+// explicit "N" blocks the keyword fallback); keyword matching only
+// applies when the flag is absent/unrecognized.
+// descriptionColumnIndex: null means "don't attempt keyword matching for
+// this sheet" -- the caller decides this from the detector's OWN
+// keywordFallbackAvailable determination (see verifyRcmFindings below).
+function independentlyComputeRcmForRow(row, columns, descriptionColumnIndex) {
+  const flag = readReverseChargeFlagIndependent(row, columns);
+  if (flag !== null) {
+    return { isRcm: flag, source: "reverse_charge_flag", matchedCategory: null };
+  }
+  if (descriptionColumnIndex !== null && descriptionColumnIndex !== undefined) {
+    const matchedCategory = matchRcmKeywordIndependent(row[descriptionColumnIndex], row, columns);
+    if (matchedCategory) return { isRcm: true, source: "keyword_match", matchedCategory };
+  }
+  return { isRcm: false, source: "no_signal", matchedCategory: null };
+}
+
+function independentlyReadRcmGstin(row, columns) {
+  if (columns.gstin === null || columns.gstin === undefined) return null;
+  const raw = row[columns.gstin];
+  return raw && String(raw).trim() !== "" ? normalizeGstinIndependent(raw) : null;
+}
+
+// sourceInput: { values, headerRowIndex, columns } -- read straight from
+// the sheet, never from the detector's already-computed output.
+// rcmResult: detectRcmForSheet()'s FULL output ({ flagged,
+// keywordFallbackAvailable, keywordFallbackReason, flagSignalAvailable })
+// -- not just .flagged, since keywordFallbackAvailable is needed as the
+// given precondition described in this file's own docstring above.
+function verifyRcmFindings(sourceInput, rcmResult) {
+  const dataRows = sourceInput.headerRowIndex === -1 ? sourceInput.values : sourceInput.values.slice(sourceInput.headerRowIndex + 1);
+  const columns = sourceInput.columns;
+  const flagged = (rcmResult && rcmResult.flagged) || [];
+  const descriptionColumnIndex = rcmResult && rcmResult.keywordFallbackAvailable && columns.particulars !== null && columns.particulars !== undefined ? columns.particulars : null;
+
+  const flaggedRowIndices = new Set(flagged.map((f) => f.rowIndex));
+
+  const results = flagged.map((proposed) => {
+    const row = dataRows[proposed.rowIndex];
+    const disagreements = [];
+    if (!row) {
+      disagreements.push({ field: "rowIndex", proposed: proposed.rowIndex, recomputed: "row not found at this index" });
+      return { rowIndex: proposed.rowIndex, gstin: proposed.gstin || null, status: "disagreement", disagreements };
+    }
+
+    const recomputed = independentlyComputeRcmForRow(row, columns, descriptionColumnIndex);
+
+    if (!recomputed.isRcm) {
+      disagreements.push({ field: "isRcm", proposed: true, recomputed: false });
+    } else if (recomputed.source !== proposed.source) {
+      disagreements.push({ field: "source", proposed: proposed.source, recomputed: recomputed.source });
+    }
+
+    const proposedCategoryId = proposed.matchedCategory ? proposed.matchedCategory.id : null;
+    const recomputedCategoryId = recomputed.matchedCategory ? recomputed.matchedCategory.id : null;
+    if (proposedCategoryId !== recomputedCategoryId) {
+      disagreements.push({ field: "matchedCategory.id", proposed: proposedCategoryId, recomputed: recomputedCategoryId });
+    }
+
+    // gstin: null is a MEANINGFUL claimed value here (unregistered
+    // supplier), not "missing data" -- see rcm-detector.js's own comment.
+    const recomputedGstin = independentlyReadRcmGstin(row, columns);
+    if (recomputedGstin !== (proposed.gstin || null)) {
+      disagreements.push({ field: "gstin", proposed: proposed.gstin, recomputed: recomputedGstin });
+    }
+
+    return { rowIndex: proposed.rowIndex, gstin: proposed.gstin || null, status: disagreements.length === 0 ? "verified" : "disagreement", disagreements };
+  });
+
+  // False-negative scan across every unflagged row, for BOTH signals at
+  // once (independentlyComputeRcmForRow already encodes the same
+  // flag-beats-keyword priority as the real detector) -- the same
+  // "silently dropped" concern as every other phase's own scan.
+  dataRows.forEach((row, rowIndex) => {
+    if (flaggedRowIndices.has(rowIndex)) return;
+    const recomputed = independentlyComputeRcmForRow(row, columns, descriptionColumnIndex);
+    if (recomputed.isRcm) {
+      results.push({
+        rowIndex,
+        gstin: independentlyReadRcmGstin(row, columns),
+        status: "disagreement",
+        disagreements: [{ field: "missing_from_flagged", proposed: null, recomputed: { source: recomputed.source, matchedCategoryId: recomputed.matchedCategory ? recomputed.matchedCategory.id : null } }],
+      });
+    }
+  });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
+// rcmBySource: the SAME array shape mentorComputeGstReconciliation()
+// already builds -- [{ sheetName, role, values, headerRowIndex, columns,
+// result: { flagged, keywordFallbackAvailable, ... } }, ...], one entry
+// per source sheet.
+function verifyRcmBySource(rcmBySource) {
+  const results = [];
+  (rcmBySource || []).forEach((source) => {
+    if (!source.result) return;
+    const sourceInput = { values: source.values, headerRowIndex: source.headerRowIndex, columns: source.columns };
+    const perSourceResults = verifyRcmFindings(sourceInput, source.result).results;
+    perSourceResults.forEach((r) => results.push({ ...r, sheetName: source.sheetName }));
+  });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     verifyVendorReconciliation,
@@ -721,5 +899,9 @@ if (typeof module !== "undefined" && module.exports) {
     verifyCrossSheetWrongHeadFindings,
     actualTaxHeadIndependent,
     expectedTaxHeadIndependent,
+    verifyRcmFindings,
+    verifyRcmBySource,
+    readReverseChargeFlagIndependent,
+    matchRcmKeywordIndependent,
   };
 }

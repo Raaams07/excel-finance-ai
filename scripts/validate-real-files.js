@@ -275,6 +275,20 @@ async function runPass2(label, pass1Result, seededStores) {
       .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
   }
 
+  // Phase 5: independent recheck of the RCM flags found for each source
+  // sheet (both the government-flag signal and the keyword-fallback
+  // signal, the latter only where the detector's own description-field
+  // genuineness check said it applies).
+  const rcv = proposal.rcmVerification;
+  if (rcv.disagreementCount === 0) {
+    console.log(`  RCM verification: OK -- 0 disagreements across ${rcv.totalChecked} row(s)`);
+  } else {
+    console.log(`  RCM verification: ${rcv.disagreementCount} DISAGREEMENT(S) across ${rcv.totalChecked} row(s) -- investigate:`);
+    rcv.results
+      .filter((r) => r.status === "disagreement")
+      .forEach((r) => r.disagreements.forEach((d) => console.log(`    GSTIN ${r.gstin} row ${r.rowIndex} (${r.sheetName}) -- ${d.field}: proposed ${JSON.stringify(d.proposed)}, recomputed ${JSON.stringify(d.recomputed)}`)));
+  }
+
   if (label === "Basai Steel Traders Apr-Aug") {
     const diff = Math.abs(summary.totalTaxPerBooks - APR_AUG_EXPECTED_BOOKS_TOTAL);
     if (diff < 1) {

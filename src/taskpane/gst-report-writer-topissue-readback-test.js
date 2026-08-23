@@ -254,6 +254,15 @@ function runTests() {
   assert(crossSheetWrongHeadFlag.amount === 0, "an incorrectSide disagreement also reports amount 0");
   assert(crossSheetWrongHeadFlag.reason.indexOf("Wrong Head (cross-sheet)") !== -1, "reason distinguishes the cross-sheet Wrong Head finding type from the single-sheet one");
 
+  const rcmFlagRow = ["27ABCDE1234F1Z5", "RCM (2A)", "RCM Category", "legal_services", "gta_freight"];
+  const rcmFlag = topIssueFromVerificationFlagRow(rcmFlagRow);
+  assert(rcmFlag.amount === 0, "a category-mismatch disagreement (both sides are text labels) reports amount 0");
+  assert(rcmFlag.reason.indexOf("RCM (2A)") !== -1, "reason distinguishes the RCM finding type, and which sheet it came from");
+
+  const rcmMissingFromFlaggedRow = ["(row 7)", "RCM (Books)", "Row exceeds tolerance but was never flagged", "(not flagged)", "source keyword_match, category legal_services"];
+  const rcmMissingFromFlagged = topIssueFromVerificationFlagRow(rcmMissingFromFlaggedRow);
+  assert(rcmMissingFromFlagged.amount === 0, "an RCM missing-from-flagged row (both sides are text) reports amount 0, same treatment as the other text-only disagreement kinds");
+
   console.log("");
 }
 

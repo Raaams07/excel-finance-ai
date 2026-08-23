@@ -640,12 +640,17 @@ const VERIFICATION_FIELD_LABELS = {
   booksHead: "Books Tax Head",
   expectedHead: "Expected Tax Head",
   incorrectSide: "Incorrect Side",
+  isRcm: "Is RCM",
+  source: "Match Source",
+  "matchedCategory.id": "RCM Category",
+  gstin: "GSTIN",
 };
 
 const VENDOR_MISMATCH_FINDING_TYPE = "Vendor Mismatch";
 const RATE_MISMATCH_FINDING_TYPE_PREFIX = "Rate Mismatch";
 const WRONG_HEAD_FINDING_TYPE = "Wrong Head (single-sheet)";
 const CROSS_SHEET_WRONG_HEAD_FINDING_TYPE = "Wrong Head (cross-sheet)";
+const RCM_FINDING_TYPE_PREFIX = "RCM";
 
 // One row per (GSTIN, disagreeing field) — flattened rather than one row
 // per GSTIN, since a genuine bug could disagree on several fields for the
@@ -756,17 +761,46 @@ function crossSheetWrongHeadVerificationFlagRows(crossSheetWrongHeadVerification
   return rows;
 }
 
-async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, rateMismatchVerification, wrongHeadVerification, crossSheetWrongHeadVerification, sheetNames) {
+// One row per (flagged row, disagreeing field) — rcmVerification comes
+// from finding-verifier.js's verifyRcmBySource(), whose per-row results
+// already carry the source sheetName. GSTIN falls back to a row
+// reference for an unregistered-supplier row (a null GSTIN is a
+// meaningful claim here, not missing data — see rcm-detector.js).
+function rcmVerificationFlagRows(rcmVerification) {
+  const rows = [];
+  rcmVerification.results.forEach((r) => {
+    if (r.status !== "disagreement") return;
+    const findingType = RCM_FINDING_TYPE_PREFIX + " (" + r.sheetName + ")";
+    const gstinLabel = r.gstin || "(row " + r.rowIndex + ")";
+    r.disagreements.forEach((d) => {
+      if (d.field === "missing_from_flagged") {
+        rows.push([
+          gstinLabel,
+          findingType,
+          VERIFICATION_FIELD_LABELS.missing_from_flagged,
+          "(not flagged)",
+          "source " + d.recomputed.source + (d.recomputed.matchedCategoryId ? ", category " + d.recomputed.matchedCategoryId : ""),
+        ]);
+      } else {
+        rows.push([gstinLabel, findingType, VERIFICATION_FIELD_LABELS[d.field] || d.field, d.proposed, d.recomputed]);
+      }
+    });
+  });
+  return rows;
+}
+
+async function writeVerificationFlagsSheet(context, vendorVerification, duplicateVerification, rateMismatchVerification, wrongHeadVerification, crossSheetWrongHeadVerification, rcmVerification, sheetNames) {
   const explanation = [
-    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch'), duplicate-invoice clusters ('GST - Duplicate Invoices'), the rate-mismatch sanity check ('GST - Rate Mismatch'), and both Wrong Head checks ('GST - Wrong Head').",
-    "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN, a date spread, a match status, a tax head) — investigate before trusting either side.",
+    "Independent, deterministic re-check of findings elsewhere in this workbook (see finding-verifier.js) — every figure here is recomputed straight from the raw '" + sheetNames.gstr2a + "'/'" + sheetNames.books + "' rows, using separately written calculations, not by re-running the same detection code. Currently covers vendor match/mismatch ('GST - Mismatch'), duplicate-invoice clusters ('GST - Duplicate Invoices'), the rate-mismatch sanity check ('GST - Rate Mismatch'), both Wrong Head checks, and RCM ('GST - RCM').",
+    "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (an amount, a GSTIN, a date spread, a match status, a tax head, an RCM match) — investigate before trusting either side.",
     "Not auto-resolved — MENTOR does not decide which side is right.",
   ];
   const rows = verificationFlagRows(vendorVerification)
     .concat(duplicateClusterVerificationFlagRows(duplicateVerification))
     .concat(rateMismatchVerificationFlagRows(rateMismatchVerification))
     .concat(wrongHeadVerificationFlagRows(wrongHeadVerification))
-    .concat(crossSheetWrongHeadVerificationFlagRows(crossSheetWrongHeadVerification));
+    .concat(crossSheetWrongHeadVerificationFlagRows(crossSheetWrongHeadVerification))
+    .concat(rcmVerificationFlagRows(rcmVerification));
   const result = await writeReportSheet(context, "GST - Verification Flags", explanation, VERIFICATION_FLAGS_HEADERS, rows, VERIFICATION_FLAGS_KEY_COLUMNS, VERIFICATION_FLAGS_RUPEE_COLUMNS);
   const itemMeta = rows.map((row, i) => ({ rowSpanStart: i, ...topIssueFromVerificationFlagRow(row) }));
   return attachTopIssueCandidates(result, "GST - Verification Flags", itemMeta);
@@ -1386,6 +1420,7 @@ async function writeGstReconciliationReport(context, data) {
       data.rateMismatchVerification,
       data.wrongHeadVerification,
       data.crossSheetWrongHeadVerification,
+      data.rcmVerification,
       data.sheetNames
     ),
   ];

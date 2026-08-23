@@ -48,6 +48,20 @@
  *       row-identity check.
  *   16. A corrupted claimed incorrectSide is caught.
  *
+ * Also proves the Phase 5 RCM check:
+ *   17. Against the REAL detector's own genuine flag-based finding, the
+ *       verifier agrees -- zero false positives.
+ *   18. A flag-based row that genuinely says "Y" but was never flagged
+ *       at all is caught as "missing_from_flagged".
+ *   19. Against the REAL detector's own genuine keyword-based finding
+ *       (with keywordFallbackAvailable true), the verifier agrees --
+ *       zero false positives.
+ *   20. A corrupted claimed matchedCategory.id is caught.
+ *   21. A genuine keyword match is correctly NOT flagged as a false
+ *       negative when keywordFallbackAvailable is false for that sheet
+ *       (the verifier respects the detector's own description-field
+ *       genuineness precondition rather than re-deciding it).
+ *
  * All data is synthetic/fictional — made-up vendor names and GSTINs
  * constructed purely to satisfy the legal GSTIN format (see gstin.js),
  * not sourced from any real company or real file.
@@ -62,6 +76,7 @@ const { findDuplicateInvoices } = require("./duplicate-invoice-detector.js");
 const { detectRateMismatch } = require("./rate-mismatch-detector.js");
 const { detectWrongHead } = require("./wrong-head-detector.js");
 const { detectCrossSheetWrongHead } = require("./cross-sheet-wrong-head-detector.js");
+const { detectRcmForSheet } = require("./rcm-detector.js");
 const {
   verifyVendorReconciliation,
   independentlyAggregateByGstin,
@@ -78,6 +93,10 @@ const {
   verifyCrossSheetWrongHeadFindings,
   actualTaxHeadIndependent,
   expectedTaxHeadIndependent,
+  verifyRcmFindings,
+  verifyRcmBySource,
+  readReverseChargeFlagIndependent,
+  matchRcmKeywordIndependent,
 } = require("./finding-verifier.js");
 
 let failures = 0;
@@ -609,6 +628,167 @@ function runWrongHeadHelpers() {
   console.log("");
 }
 
+const GSTIN_RCM_VENDOR_1 = "27ZZRCM5432Q1Z9";
+const GSTIN_RCM_VENDOR_2 = "07ZZRCM7788Q1ZO";
+
+const RCM_FLAG_COLUMNS = { gstin: 0, particulars: 1, reverseCharge: 2, invoiceNumber: null, voucherNumber: null };
+const RCM_FLAG_HEADER_ROW = ["GSTIN", "Particulars", "Reverse Charge"];
+function buildRcmFlagSourceInput(rows) {
+  return { values: [RCM_FLAG_HEADER_ROW, ...rows], headerRowIndex: 0, columns: RCM_FLAG_COLUMNS };
+}
+
+const RCM_KEYWORD_COLUMNS = { gstin: 0, particulars: 1, reverseCharge: null, invoiceNumber: null, voucherNumber: null };
+const RCM_KEYWORD_HEADER_ROW = ["GSTIN", "Particulars"];
+function buildRcmKeywordSourceInput(rows) {
+  return { values: [RCM_KEYWORD_HEADER_ROW, ...rows], headerRowIndex: 0, columns: RCM_KEYWORD_COLUMNS };
+}
+
+function runRcmFlagNoFalsePositives() {
+  console.log("-- RCM (flag-based): no false positives against the REAL detector's own genuine finding --\n");
+
+  const sourceInput = buildRcmFlagSourceInput([
+    [GSTIN_RCM_VENDOR_1, "Office stationery purchase", "Y"],
+    [GSTIN_RCM_VENDOR_2, "Regular purchase", "N"],
+  ]);
+  const detected = detectRcmForSheet(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  assert(detected.flagged.length === 1, "sanity check: only the flag='Y' row is flagged");
+
+  const verification = verifyRcmFindings(sourceInput, detected);
+  assert(verification.totalChecked === 1, "one flagged row checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the detector's own correct flag");
+  assert(verification.results[0].status === "verified", "the individual result reports 'verified'");
+
+  console.log("");
+}
+
+function runRcmFlagCatchesFalseNegative() {
+  console.log("-- RCM (flag-based): catches a genuinely 'Y'-flagged row that was never flagged at all --\n");
+
+  const sourceInput = buildRcmFlagSourceInput([[GSTIN_RCM_VENDOR_1, "Office stationery purchase", "Y"]]);
+  // Simulate the detector silently missing this row.
+  const rcmResult = { flagged: [], keywordFallbackAvailable: false, flagSignalAvailable: true };
+
+  const verification = verifyRcmFindings(sourceInput, rcmResult);
+  assert(verification.disagreementCount === 1, "the silently-missed row is caught");
+  const missed = verification.results.find((r) => r.rowIndex === 0);
+  assert(!!missed, "the missed row's rowIndex (0) is identified");
+  assert(missed.disagreements[0].field === "missing_from_flagged", "flagged specifically as missing_from_flagged");
+  assert(missed.disagreements[0].recomputed.source === "reverse_charge_flag", "the recomputed source (reverse_charge_flag) is reported");
+
+  console.log("");
+}
+
+function runRcmKeywordNoFalsePositives() {
+  console.log("-- RCM (keyword-based): no false positives against the REAL detector's own genuine finding --\n");
+
+  const sourceInput = buildRcmKeywordSourceInput([
+    [GSTIN_RCM_VENDOR_1, "GTA Freight Charges - Inbound Material"],
+    [GSTIN_RCM_VENDOR_2, "Office Stationery Purchase"],
+  ]);
+  const detected = detectRcmForSheet(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  assert(detected.keywordFallbackAvailable === true, "sanity check: too little repeat-transaction data to judge genuineness -> findDescriptionColumn trusts the header, keyword fallback is available");
+  assert(detected.flagged.length === 1 && detected.flagged[0].matchedCategory.id === "gta_freight", "sanity check: the real detector correctly identifies the GTA freight row");
+
+  const verification = verifyRcmFindings(sourceInput, detected);
+  assert(verification.totalChecked === 1, "one flagged row checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the detector's own correct finding");
+
+  console.log("");
+}
+
+function runRcmKeywordCatchesFalseNegative() {
+  console.log("-- RCM (keyword-based): catches a genuine keyword match that was never flagged at all --\n");
+
+  const sourceInput = buildRcmKeywordSourceInput([[GSTIN_RCM_VENDOR_1, "Legal Fees - Advocate Retainer"]]);
+  const rcmResult = { flagged: [], keywordFallbackAvailable: true, flagSignalAvailable: false };
+
+  const verification = verifyRcmFindings(sourceInput, rcmResult);
+  assert(verification.disagreementCount === 1, "the silently-missed keyword match is caught");
+  const missed = verification.results.find((r) => r.rowIndex === 0);
+  assert(missed.disagreements[0].recomputed.source === "keyword_match" && missed.disagreements[0].recomputed.matchedCategoryId === "legal_services", "the recomputed source and category are reported");
+
+  console.log("");
+}
+
+function runRcmCatchesCorruptedCategory() {
+  console.log("-- RCM: catches a corrupted claimed matchedCategory --\n");
+
+  const sourceInput = buildRcmKeywordSourceInput([[GSTIN_RCM_VENDOR_1, "GTA Freight Charges - Inbound Material"]]);
+  const detected = detectRcmForSheet(sourceInput.values, sourceInput.headerRowIndex, sourceInput.columns);
+  const realFlag = detected.flagged[0];
+
+  // Simulate a bug: the proposed category is "legal_services" instead of
+  // the real "gta_freight".
+  const corrupted = { ...realFlag, matchedCategory: { ...realFlag.matchedCategory, id: "legal_services" } };
+
+  const verification = verifyRcmFindings(sourceInput, { ...detected, flagged: [corrupted] });
+  assert(verification.disagreementCount === 1, "the corrupted category claim is flagged");
+  const disagreement = verification.results[0].disagreements.find((d) => d.field === "matchedCategory.id");
+  assert(!!disagreement && disagreement.proposed === "legal_services" && disagreement.recomputed === "gta_freight", "reports both the wrong proposed category and the correctly recomputed one");
+
+  console.log("");
+}
+
+function runRcmRespectsKeywordFallbackUnavailable() {
+  console.log("-- RCM: does NOT flag a false negative when keywordFallbackAvailable is false, even with a real keyword present --\n");
+
+  const sourceInput = buildRcmKeywordSourceInput([[GSTIN_RCM_VENDOR_1, "GTA Freight Charges - Inbound Material"]]);
+  // Simulates a sheet where description-field.js's own genuineness
+  // heuristic determined Particulars behaves like a vendor-name field,
+  // not a real description -- the verifier must respect that
+  // precondition rather than re-deciding it (see finding-verifier.js's
+  // own docstring, Phase 5 section, for why).
+  const rcmResult = { flagged: [], keywordFallbackAvailable: false, flagSignalAvailable: false };
+
+  const verification = verifyRcmFindings(sourceInput, rcmResult);
+  assert(verification.disagreementCount === 0, "no false-negative flag is raised, even though the raw text contains a genuine GTA keyword");
+
+  console.log("");
+}
+
+function runRcmBySourceCombinesSheets() {
+  console.log("-- RCM: verifyRcmBySource combines both sheets, tagging each result's source --\n");
+
+  const gstr2aSource = buildRcmFlagSourceInput([[GSTIN_RCM_VENDOR_1, "Office stationery", "Y"]]);
+  const booksSource = buildRcmKeywordSourceInput([[GSTIN_RCM_VENDOR_2, "Legal Fees - Advocate Retainer"]]);
+  const gstr2aResult = detectRcmForSheet(gstr2aSource.values, gstr2aSource.headerRowIndex, gstr2aSource.columns);
+  const booksResult = detectRcmForSheet(booksSource.values, booksSource.headerRowIndex, booksSource.columns);
+
+  const rcmBySource = [
+    { sheetName: "2A", role: "gstr2a", ...gstr2aSource, result: gstr2aResult },
+    { sheetName: "Books", role: "purchase_register", ...booksSource, result: booksResult },
+  ];
+
+  const verification = verifyRcmBySource(rcmBySource);
+  assert(verification.totalChecked === 2, "one genuine finding from each of the two sheets, both checked");
+  assert(verification.disagreementCount === 0, "both are correct, zero disagreements");
+  assert(verification.results.every((r) => r.sheetName === "2A" || r.sheetName === "Books"), "every result is tagged with which sheet it came from");
+
+  console.log("");
+}
+
+function runRcmHelpers() {
+  console.log("-- RCM independent helpers --\n");
+
+  assert(readReverseChargeFlagIndependent(["x", "y", "Y"], { reverseCharge: 2 }) === true, "readReverseChargeFlagIndependent recognizes 'Y'");
+  assert(readReverseChargeFlagIndependent(["x", "y", "N"], { reverseCharge: 2 }) === false, "recognizes 'N'");
+  assert(readReverseChargeFlagIndependent(["x", "y", ""], { reverseCharge: 2 }) === null, "blank falls through to null (not a definitive flag)");
+  assert(readReverseChargeFlagIndependent(["x", "y", "Y"], { reverseCharge: null }) === null, "no reverseCharge column at all -> null");
+
+  assert(matchRcmKeywordIndependent("GTA Freight Charges", ["x"], { gstin: null }).id === "gta_freight", "matchRcmKeywordIndependent identifies a GTA freight keyword");
+  assert(matchRcmKeywordIndependent("Office Stationery", ["x"], { gstin: null }) === null, "no keyword match -> null");
+  assert(
+    matchRcmKeywordIndependent("Metal Scrap Purchase", ["27ABCDE1234F1Z5"], { gstin: 0 }) === null,
+    "metal_scrap requires an unregistered supplier -- a populated GSTIN blocks the match even though the keyword hits, matching rcm-config.js's own gating rule"
+  );
+  assert(
+    matchRcmKeywordIndependent("Metal Scrap Purchase", [""], { gstin: 0 }).id === "metal_scrap",
+    "a blank GSTIN (unregistered supplier) allows the metal_scrap match"
+  );
+
+  console.log("");
+}
+
 function run() {
   runNoFalsePositives();
   runCatchesCorruptedAmount();
@@ -633,6 +813,14 @@ function run() {
   runCrossSheetWrongHeadCatchesWrongRowIndex();
   runCrossSheetWrongHeadCatchesCorruptedIncorrectSide();
   runWrongHeadHelpers();
+  runRcmFlagNoFalsePositives();
+  runRcmFlagCatchesFalseNegative();
+  runRcmKeywordNoFalsePositives();
+  runRcmKeywordCatchesFalseNegative();
+  runRcmCatchesCorruptedCategory();
+  runRcmRespectsKeywordFallbackUnavailable();
+  runRcmBySourceCombinesSheets();
+  runRcmHelpers();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);
