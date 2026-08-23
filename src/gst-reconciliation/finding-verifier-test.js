@@ -62,13 +62,41 @@
  *       (the verifier respects the detector's own description-field
  *       genuineness precondition rather than re-deciding it).
  *
+ * Also proves the Phase 6 period-reconciliation check:
+ *   22. Against the REAL rules' own genuine period_difference finding,
+ *       the verifier agrees -- zero false positives.
+ *   23. A genuinely material month silently dropped from the claimed
+ *       findings is caught as "missing_from_findings" (false negative).
+ *   24. A claimed finding for a month that's actually within tolerance
+ *       is caught as "should_not_be_flagged" (false positive).
+ *   25. A corrupted field (diff) on an otherwise-real finding is caught.
+ *   26. Rule 88C: agrees on a genuine trigger, and catches a corrupted
+ *       rule88c.triggered claim.
+ *   27. Timing spillover: agrees on a genuine pair, and catches a
+ *       corrupted net.
+ *   28. RCM tiering: agrees on genuine tiers, catches a corrupted tier,
+ *       and catches months silently dropped entirely.
+ *   29. Two DIFFERENT blocks sharing the same pairType/taxHead/month
+ *       (the real motivating file's own INWARDS pattern) are verified
+ *       independently -- one block's genuine finding and the other
+ *       block's reconciled month for the SAME month label never cross-
+ *       contaminate each other.
+ *   30. Against the REAL client file's full pipeline output
+ *       (computeGstPeriodReconciliation), the verifier agrees on every
+ *       real finding across every block -- zero false positives at full
+ *       workbook scale.
+ *
  * All data is synthetic/fictional — made-up vendor names and GSTINs
  * constructed purely to satisfy the legal GSTIN format (see gstin.js),
- * not sourced from any real company or real file.
+ * not sourced from any real company or real file, EXCEPT test 30 above,
+ * which runs against the real gitignored client file already used by
+ * gst-period-workflow-test.js (skipped if not present).
  *
  * Run with: node src/gst-reconciliation/finding-verifier-test.js
  */
 
+const fs = require("fs");
+const path = require("path");
 const { extractSheetSignals } = require("../sheet-classifier/signal-extractor.js");
 const { recognizeGstRole } = require("./gst-role-recognizer.js");
 const { reconcileGstr2aVsBooks } = require("./gstr2a-vs-books-reconciler.js");
@@ -77,6 +105,9 @@ const { detectRateMismatch } = require("./rate-mismatch-detector.js");
 const { detectWrongHead } = require("./wrong-head-detector.js");
 const { detectCrossSheetWrongHead } = require("./cross-sheet-wrong-head-detector.js");
 const { detectRcmForSheet } = require("./rcm-detector.js");
+const { buildPeriodFindings, buildRcmFindings } = require("./gst-period-rules.js");
+const { computeGstPeriodReconciliation } = require("./gst-period-workflow.js");
+const { readWorkbookSheets } = require("../sheet-classifier/xlsx-test-helper.js");
 const {
   verifyVendorReconciliation,
   independentlyAggregateByGstin,
@@ -97,7 +128,15 @@ const {
   verifyRcmBySource,
   readReverseChargeFlagIndependent,
   matchRcmKeywordIndependent,
+  verifyGstPeriodReconciliation,
+  verifyPeriodFindings,
+  verifyRcmPeriodFindings,
+  comparePeriodIndependent,
+  checkRule88CThresholdIndependent,
+  rankRcmPeriodsByMaterialityIndependent,
 } = require("./finding-verifier.js");
+
+const REAL_PERIOD_FILE = path.join(__dirname, "..", "demo-data", "GST Reco Sheeet up to Dec.xlsx");
 
 let failures = 0;
 function assert(condition, description) {
@@ -789,6 +828,251 @@ function runRcmHelpers() {
   console.log("");
 }
 
+function tagFindings(findings, sheetName, blockIndex) {
+  findings.forEach((f) => {
+    f.sheetName = sheetName;
+    f.blockIndex = blockIndex;
+  });
+  return findings;
+}
+
+function runPeriodDifferenceNoFalsePositives() {
+  console.log("-- Period reconciliation: no false positives against the REAL rules' own genuine finding --\n");
+
+  const periods = [
+    { month: "Jan", sideAValue: 100000, sideBValue: 100000 }, // reconciled
+    { month: "Feb", sideAValue: 105000, sideBValue: 100000 }, // material: diff=5000
+    { month: "Mar", sideAValue: 100000, sideBValue: 100000 }, // reconciled
+  ];
+  const claimed = tagFindings(buildPeriodFindings("gstr3b_vs_books", "CGST", periods), "INWARDS", 0);
+  assert(claimed.length === 1 && claimed[0].month === "Feb", "sanity check: only the genuinely material Feb month is flagged");
+
+  const series = { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods };
+  const verification = verifyPeriodFindings(claimed, [series]);
+  assert(verification.totalChecked === 1, "one finding checked (Jan/Mar correctly produce no claim to check at all)");
+  assert(verification.disagreementCount === 0, "zero disagreements against the rules' own correct finding");
+
+  console.log("");
+}
+
+function runPeriodDifferenceCatchesFalseNegative() {
+  console.log("-- Period reconciliation: catches a genuinely material month silently dropped from the findings --\n");
+
+  const periods = [{ month: "Feb", sideAValue: 105000, sideBValue: 100000 }];
+  const series = { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods };
+
+  // Simulate the pipeline silently dropping Feb's real finding.
+  const verification = verifyPeriodFindings([], [series]);
+  assert(verification.disagreementCount === 1, "the silently-dropped month is caught");
+  const missed = verification.results.find((r) => r.status === "disagreement");
+  assert(missed.disagreements[0].field === "missing_from_findings", "flagged specifically as missing_from_findings");
+  assert(missed.disagreements[0].recomputed.month === "Feb", "the recomputed finding's month is reported");
+
+  console.log("");
+}
+
+function runPeriodDifferenceCatchesFalsePositive() {
+  console.log("-- Period reconciliation: catches a claimed finding for a month that's actually reconciled --\n");
+
+  const periods = [{ month: "Jan", sideAValue: 100000, sideBValue: 100000 }]; // genuinely reconciled
+  const series = { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods };
+
+  // Simulate a bug: a finding is claimed for Jan even though the real
+  // series data shows it's reconciled.
+  const bogusFinding = { kind: "period_difference", pairType: "gstr3b_vs_books", taxHead: "CGST", month: "Jan", sideAValue: 105000, sideBValue: 100000, diff: 5000, scale: 105000, sheetName: "INWARDS", blockIndex: 0 };
+
+  const verification = verifyPeriodFindings([bogusFinding], [series]);
+  assert(verification.disagreementCount === 1, "the unsupported finding is caught");
+  const bad = verification.results.find((r) => r.status === "disagreement");
+  assert(bad.disagreements[0].field === "should_not_be_flagged", "flagged specifically as should_not_be_flagged -- the raw series data doesn't support this claim");
+
+  console.log("");
+}
+
+function runPeriodDifferenceCatchesCorruptedField() {
+  console.log("-- Period reconciliation: catches a corrupted field on an otherwise-real finding --\n");
+
+  const periods = [{ month: "Feb", sideAValue: 105000, sideBValue: 100000 }];
+  const series = { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods };
+  const real = tagFindings(buildPeriodFindings("gstr3b_vs_books", "CGST", periods), "INWARDS", 0)[0];
+
+  const corrupted = { ...real, diff: 9999 };
+  const verification = verifyPeriodFindings([corrupted], [series]);
+  assert(verification.disagreementCount === 1, "the corrupted diff is flagged");
+  const disagreement = verification.results[0].disagreements.find((d) => d.field === "diff");
+  assert(!!disagreement && disagreement.proposed === 9999 && disagreement.recomputed === 5000, "reports both the wrong proposed diff and the correctly recomputed one");
+
+  console.log("");
+}
+
+function runRule88C() {
+  console.log("-- Period reconciliation: Rule 88C threshold --\n");
+
+  // Excess = 50000, threshold = min(100000, 20% of 100000 = 20000) =
+  // 20000 -- 50000 > 20000, so Rule 88C triggers.
+  const periods = [{ month: "Apr", sideAValue: 150000, sideBValue: 100000 }];
+  const real = tagFindings(buildPeriodFindings("gstr1_vs_gstr3b", "IGST", periods), "OUTWARDS", 0)[0];
+  assert(real.rule88c && real.rule88c.triggered === true, "sanity check: the real rules correctly trigger Rule 88C");
+
+  const series = { sheetName: "OUTWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr1_vs_gstr3b", taxHead: "IGST", periods };
+  const verification = verifyPeriodFindings([real], [series]);
+  assert(verification.disagreementCount === 0, "zero disagreements against the genuine Rule 88C trigger");
+
+  const corrupted = { ...real, rule88c: undefined };
+  const verificationBad = verifyPeriodFindings([corrupted], [series]);
+  assert(verificationBad.disagreementCount === 1, "a suppressed Rule 88C claim is caught");
+  const disagreement = verificationBad.results[0].disagreements.find((d) => d.field === "rule88c.triggered");
+  assert(!!disagreement && disagreement.proposed === false && disagreement.recomputed === true, "reports both the wrongly-claimed (absent) trigger and the correctly recomputed (present) one");
+
+  console.log("");
+}
+
+function runTimingSpillover() {
+  console.log("-- Period reconciliation: timing spillover --\n");
+
+  // Nov short by 5000, Dec over by 5003 -- opposite signs, net=3, well
+  // within tolerance (scale ~1,000,000+ -> tolerance ~100).
+  const periods = [
+    { month: "Nov", sideAValue: 995000, sideBValue: 1000000 },
+    { month: "Dec", sideAValue: 1005003, sideBValue: 1000000 },
+  ];
+  const real = tagFindings(buildPeriodFindings("gstr3b_vs_books", "CGST", periods), "INWARDS", 0);
+  assert(real.length === 1 && real[0].kind === "timing_spillover", "sanity check: the real rules correctly detect one spillover pair, not two independent differences");
+
+  const series = { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods };
+  const verification = verifyPeriodFindings(real, [series]);
+  assert(verification.disagreementCount === 0, "zero disagreements against the genuine spillover pair");
+
+  const corrupted = { ...real[0], net: 9999 };
+  const verificationBad = verifyPeriodFindings([corrupted], [series]);
+  assert(verificationBad.disagreementCount === 1, "a corrupted net is caught");
+  const disagreement = verificationBad.results[0].disagreements.find((d) => d.field === "net");
+  assert(!!disagreement && disagreement.proposed === 9999, "reports the wrongly-claimed net");
+
+  console.log("");
+}
+
+function runRcmPeriodTiering() {
+  console.log("-- Period reconciliation: RCM materiality tiering --\n");
+
+  // annualTotal = 50500, threshold = 1% = 505 -- Jan (500) is below,
+  // tier 3; Feb (50000) is well above, tier 1.
+  const periods = [
+    { month: "Jan", amount: 500 },
+    { month: "Feb", amount: 50000 },
+  ];
+  const real = tagFindings(buildRcmFindings(periods), "INWARDS", 1);
+  const jan = real.find((f) => f.month === "Jan");
+  const feb = real.find((f) => f.month === "Feb");
+  assert(jan.tier === 3 && feb.tier === 1, "sanity check: the real rules correctly tier Jan (below threshold) and Feb (above) differently");
+
+  const series = { sheetName: "INWARDS", blockIndex: 1, kind: "rcm", periods };
+  const verification = verifyRcmPeriodFindings(real, [series]);
+  assert(verification.totalChecked === 2, "both months checked");
+  assert(verification.disagreementCount === 0, "zero disagreements against the genuinely correct tiers");
+
+  const corruptedTier = real.map((f) => (f.month === "Jan" ? { ...f, tier: 1 } : f));
+  const verificationBadTier = verifyRcmPeriodFindings(corruptedTier, [series]);
+  assert(verificationBadTier.disagreementCount === 1, "a corrupted tier claim is caught");
+  const tierDisagreement = verificationBadTier.results.find((r) => r.status === "disagreement").disagreements.find((d) => d.field === "tier");
+  assert(!!tierDisagreement && tierDisagreement.proposed === 1 && tierDisagreement.recomputed === 3, "reports both the wrongly-claimed tier and the correctly recomputed one");
+
+  const verificationMissing = verifyRcmPeriodFindings([], [series]);
+  assert(verificationMissing.disagreementCount === 2, "both months silently dropped from the findings are caught");
+  assert(verificationMissing.results.every((r) => r.disagreements[0].field === "missing_from_findings"), "both flagged specifically as missing_from_findings");
+
+  console.log("");
+}
+
+function runPeriodTwoBlockDisambiguation() {
+  console.log("-- Period reconciliation: two DIFFERENT blocks sharing pairType/taxHead/month don't cross-contaminate --\n");
+
+  // Mirrors the real motivating file's own INWARDS pattern: two
+  // coexisting GSTR-3B-vs-Books blocks. Same month label, DIFFERENT
+  // underlying data -- block 0 has a real January difference, block 1's
+  // January is reconciled.
+  const periodsBlock0 = [{ month: "Jan", sideAValue: 105000, sideBValue: 100000 }];
+  const periodsBlock1 = [{ month: "Jan", sideAValue: 100000, sideBValue: 100000 }];
+
+  const findingsBlock0 = tagFindings(buildPeriodFindings("gstr3b_vs_books", "CGST", periodsBlock0), "INWARDS", 0);
+  // Block 1 produces no findings at all (reconciled).
+
+  const seriesByBlock = [
+    { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods: periodsBlock0 },
+    { sheetName: "INWARDS", blockIndex: 1, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods: periodsBlock1 },
+  ];
+
+  const verification = verifyPeriodFindings(findingsBlock0, seriesByBlock);
+  assert(verification.disagreementCount === 0, "block 0's genuine finding verifies correctly, and block 1's reconciled January produces no phantom disagreement despite sharing the same pairType/taxHead/month as block 0");
+
+  console.log("");
+}
+
+function runVerifyGstPeriodReconciliationCombines() {
+  console.log("-- Period reconciliation: verifyGstPeriodReconciliation combines period + RCM verification --\n");
+
+  const periods = [{ month: "Feb", sideAValue: 105000, sideBValue: 100000 }];
+  const periodFindings = tagFindings(buildPeriodFindings("gstr3b_vs_books", "CGST", periods), "INWARDS", 0);
+
+  const rcmPeriods = [{ month: "Jan", amount: 500 }];
+  const rcmFindings = tagFindings(buildRcmFindings(rcmPeriods), "INWARDS", 1);
+
+  const proposal = {
+    periodFindings,
+    rcmFindings,
+    periodSeriesByBlock: [
+      { sheetName: "INWARDS", blockIndex: 0, kind: "comparison", pairType: "gstr3b_vs_books", taxHead: "CGST", periods },
+      { sheetName: "INWARDS", blockIndex: 1, kind: "rcm", periods: rcmPeriods },
+    ],
+  };
+
+  const verification = verifyGstPeriodReconciliation(proposal);
+  assert(verification.disagreementCount === 0, "zero disagreements combining both checks");
+  assert(verification.totalChecked === verification.periodFindingsVerification.totalChecked + verification.rcmFindingsVerification.totalChecked, "totalChecked is the sum of both sub-verifications");
+
+  console.log("");
+}
+
+function runPeriodHelpers() {
+  console.log("-- Period reconciliation independent helpers --\n");
+
+  const reconciled = comparePeriodIndependent("Jan", 100000, 100000);
+  assert(reconciled.reconciled === true, "comparePeriodIndependent: identical sides are reconciled");
+  const material = comparePeriodIndependent("Feb", 105000, 100000);
+  assert(material.reconciled === false && material.diff === 5000, "comparePeriodIndependent: a real gap is not reconciled, diff computed correctly");
+
+  assert(checkRule88CThresholdIndependent(150000, 100000).triggered === true, "checkRule88CThresholdIndependent: excess of 50000 exceeds the 20000 threshold");
+  assert(checkRule88CThresholdIndependent(100000, 150000).triggered === false, "checkRule88CThresholdIndependent: directional -- GSTR-3B exceeding GSTR-1 never triggers");
+
+  const tiers = rankRcmPeriodsByMaterialityIndependent([{ month: "Jan", amount: 500 }, { month: "Feb", amount: 50000 }]);
+  assert(tiers.find((t) => t.month === "Jan").tier === 3 && tiers.find((t) => t.month === "Feb").tier === 1, "rankRcmPeriodsByMaterialityIndependent tiers correctly");
+
+  console.log("");
+}
+
+function runRealPeriodWorkbook() {
+  if (!fs.existsSync(REAL_PERIOD_FILE)) {
+    console.log("-- Real period-reconciliation file not present in this environment -- skipping --\n");
+    return;
+  }
+
+  console.log("-- Period reconciliation: REAL client file, full pipeline, zero false positives at workbook scale --\n");
+
+  const sheets = readWorkbookSheets(REAL_PERIOD_FILE);
+  const proposal = computeGstPeriodReconciliation(sheets);
+  assert(proposal.hasContent === true, "sanity check: the real workbook produces real content");
+  assert(proposal.periodFindings.length > 0 && proposal.rcmFindings.length > 0, "sanity check: real findings of both kinds exist");
+
+  const verification = verifyGstPeriodReconciliation(proposal);
+  assert(
+    verification.totalChecked === proposal.periodFindings.length + proposal.rcmFindings.length,
+    "every real finding (period + RCM) across every block was checked, including the two coexisting GSTR-3B-vs-Books blocks on INWARDS"
+  );
+  assert(verification.disagreementCount === 0, "zero disagreements against the real rules' own genuine output across the whole real workbook");
+
+  console.log("");
+}
+
 function run() {
   runNoFalsePositives();
   runCatchesCorruptedAmount();
@@ -821,6 +1105,17 @@ function run() {
   runRcmRespectsKeywordFallbackUnavailable();
   runRcmBySourceCombinesSheets();
   runRcmHelpers();
+  runPeriodDifferenceNoFalsePositives();
+  runPeriodDifferenceCatchesFalseNegative();
+  runPeriodDifferenceCatchesFalsePositive();
+  runPeriodDifferenceCatchesCorruptedField();
+  runRule88C();
+  runTimingSpillover();
+  runRcmPeriodTiering();
+  runPeriodTwoBlockDisambiguation();
+  runVerifyGstPeriodReconciliationCombines();
+  runPeriodHelpers();
+  runRealPeriodWorkbook();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

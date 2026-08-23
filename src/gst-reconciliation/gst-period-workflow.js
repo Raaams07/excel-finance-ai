@@ -24,6 +24,21 @@
  * pairType, or "rcm") contributes findings; a block that comes back
  * "unknown" is reported in blockSummary for visibility (so a reviewer can
  * see MENTOR found *something* it couldn't place) but never guessed at.
+ *
+ * Every finding pushed to periodFindings/rcmFindings is tagged with the
+ * sheetName/blockIndex it came from, and periodSeriesByBlock exposes the
+ * raw (pre-finding) { month, sideAValue, sideBValue } / { month, amount }
+ * series each block produced. Both are additive — existing consumers that
+ * only read the fields they already know about are unaffected. They exist
+ * because a real file can have two DIFFERENT blocks sharing the same
+ * pairType/taxHead (the real motivating file's INWARDS sheet has two
+ * coexisting GSTR-3B-vs-Books blocks) — without a block-level tag, two
+ * conflicting findings for the same month would be indistinguishable from
+ * each other, both in the UI and to finding-verifier.js's own independent
+ * recheck (see that file's Phase 6), which needs the raw per-block series
+ * to recompute against without re-running this file's own
+ * segmentation/recognition/extraction (a content-based heuristic layer,
+ * deliberately not re-verified — see finding-verifier.js's own docstring).
  */
 
 const { segmentSheetIntoBlocks } = require("../sheet-classifier/sheet-block-segmenter.js");
@@ -35,9 +50,10 @@ const { buildPeriodFindings, buildRcmFindings } = require("./gst-period-rules.js
 //
 // -> {
 //      periodFindings: [...buildPeriodFindings() output, concatenated
-//        across every recognized comparison block/tax head],
+//        across every recognized comparison block/tax head, each finding
+//        additionally tagged with sheetName/blockIndex],
 //      rcmFindings: [...buildRcmFindings() output, concatenated across
-//        every recognized RCM block],
+//        every recognized RCM block, likewise tagged],
 //      blockSummary: [{ sheetName, blockIndex, startRow, endRow, role,
 //        pairType, taxHeadsCompared }, ...] — every block found on every
 //        sheet, recognized or not, for diagnostic visibility,
@@ -45,11 +61,16 @@ const { buildPeriodFindings, buildRcmFindings } = require("./gst-period-rules.js
 //        empty workbook, or one with no GSTR-1/3B/Books-shaped blocks,
 //        correctly produces hasContent: false rather than an empty-but-
 //        technically-valid proposal),
+//      periodSeriesByBlock: [{ sheetName, blockIndex, kind: "comparison",
+//        pairType, taxHead, periods }, ...] and [{ ..., kind: "rcm",
+//        periods }, ...] — the raw, pre-finding series each recognized
+//        block produced (see this file's own docstring above for why).
 //    }
 function computeGstPeriodReconciliation(sheets) {
   const periodFindings = [];
   const rcmFindings = [];
   const blockSummary = [];
+  const periodSeriesByBlock = [];
 
   for (const sheet of sheets || []) {
     if (!sheet.values || sheet.values.length === 0) continue;
@@ -71,13 +92,25 @@ function computeGstPeriodReconciliation(sheets) {
         const periodsByTaxHead = extractPeriodsFromBlock(sheet.values, block, recognized);
         for (const [taxHead, periods] of Object.entries(periodsByTaxHead)) {
           summaryEntry.taxHeadsCompared.push(taxHead);
-          periodFindings.push(...buildPeriodFindings(recognized.pairType, taxHead, periods));
+          const findings = buildPeriodFindings(recognized.pairType, taxHead, periods);
+          findings.forEach((f) => {
+            f.sheetName = sheet.name;
+            f.blockIndex = blockIndex;
+          });
+          periodFindings.push(...findings);
+          periodSeriesByBlock.push({ sheetName: sheet.name, blockIndex, kind: "comparison", pairType: recognized.pairType, taxHead, periods });
         }
       } else if (recognized.role === "rcm") {
         const rcmPeriods = extractRcmPeriodsFromBlock(sheet.values, block, recognized);
         if (rcmPeriods.length > 0) {
           summaryEntry.taxHeadsCompared.push("RCM liability");
-          rcmFindings.push(...buildRcmFindings(rcmPeriods));
+          const findings = buildRcmFindings(rcmPeriods);
+          findings.forEach((f) => {
+            f.sheetName = sheet.name;
+            f.blockIndex = blockIndex;
+          });
+          rcmFindings.push(...findings);
+          periodSeriesByBlock.push({ sheetName: sheet.name, blockIndex, kind: "rcm", periods: rcmPeriods });
         }
       }
       // role === "unknown" -- still recorded in blockSummary above, no
@@ -89,7 +122,7 @@ function computeGstPeriodReconciliation(sheets) {
 
   const hasContent = blockSummary.some((b) => b.role === "comparison" || b.role === "rcm");
 
-  return { periodFindings, rcmFindings, blockSummary, hasContent };
+  return { periodFindings, rcmFindings, blockSummary, hasContent, periodSeriesByBlock };
 }
 
 if (typeof module !== "undefined" && module.exports) {

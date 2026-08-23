@@ -81,8 +81,36 @@
  * independently re-derived, including a false-negative scan across every
  * row for each signal.
  *
- * Other finding types (period reconciliation) are a
- * later phase, not covered here yet.
+ * Phase 6: period reconciliation (GSTR-1/3B/Books) — a genuinely
+ * different workflow (no 2A/Books pair; scans arbitrary sheets/blocks —
+ * see gst-period-workflow.js). Its pipeline has TWO very different kinds
+ * of layer:
+ *   - segmentSheetIntoBlocks (geometric table-boundary detection) and
+ *     recognizePeriodBlock (content-based pairType/RCM classification)
+ *     are THE most heuristic part of this whole codebase (window-
+ *     comparison, density signals, header-shape scoring — see sheet-
+ *     block-segmenter.js's own docstring). Re-running these
+ *     independently would mean re-implementing that whole heuristic
+ *     policy, same reasoning as every "NOT re-run" heuristic in earlier
+ *     phases — so this phase does NOT re-derive which blocks exist or
+ *     what they are.
+ *   - gst-period-reconciliation.js's tolerance/timing-spillover
+ *     classification and gst-period-rules.js's Rule 88C/RCM-tier
+ *     thresholding, GIVEN an already-extracted { month, sideAValue,
+ *     sideBValue } / { month, amount } series, are plain deterministic
+ *     arithmetic — exactly like Phase 1/3/4(single-sheet)'s own core
+ *     comparisons. Fully independently reimplemented here (own
+ *     tolerance/spillover-pairing/Rule-88C/RCM-tier logic), sharing only
+ *     the policy constants (PERIOD_NOISE_FLOOR/PERCENT,
+ *     RULE_88C_*_THRESHOLD, RCM_MATERIALITY_PERCENT).
+ * The raw per-block series (periodSeriesByBlock) is taken as given input
+ * — the "already-extracted facts" this phase recomputes FROM, the same
+ * role raw sheet cells play in Phase 1. Compares the independently-
+ * rebuilt finding set against the ACTUAL periodFindings/rcmFindings as
+ * two SETS (keyed by month or by month-pair), which catches both a
+ * wrongly-flagged month (false positive) and a silently-missed one
+ * (false negative) in one pass — the two-sided version of every other
+ * phase's own false-negative scan.
  *
  * "Propose, don't auto-execute" applies here too, in a specific sense:
  * this module never overrides or discards the original detector's
@@ -96,6 +124,8 @@ const { TOLERANCE_FLOOR: RATE_MISMATCH_TOLERANCE_FLOOR, TOLERANCE_PERCENT: RATE_
 const { TOLERANCE: WRONG_HEAD_TOLERANCE } = require("./wrong-head-detector.js");
 const { stateCodeFromGstin, extractStateCodeFromPlaceOfSupply } = require("./gst-state-codes.js");
 const { RCM_CATEGORIES } = require("./rcm-config.js");
+const { PERIOD_NOISE_FLOOR, PERIOD_NOISE_PERCENT, RCM_MATERIALITY_PERCENT: PERIOD_RCM_MATERIALITY_PERCENT } = require("./gst-period-reconciliation.js");
+const { RULE_88C_FLAT_THRESHOLD, RULE_88C_PERCENT_THRESHOLD } = require("./gst-period-rules.js");
 
 // Bug-catching tolerance for comparing the SAME figure computed two
 // different ways — not the business-policy noise tolerance (that's the
@@ -882,6 +912,278 @@ function verifyRcmBySource(rcmBySource) {
   };
 }
 
+/* ============================================================
+   Phase 6: period reconciliation (GSTR-1/3B/Books)
+   ============================================================ */
+
+// Mirrors gst-period-reconciliation.js's toleranceFor()/isWithinTolerance()
+// -- independently reimplemented, sharing only the policy constants.
+function toleranceForPeriodIndependent(scale) {
+  return Math.max(PERIOD_NOISE_FLOOR, Math.abs(scale) * PERIOD_NOISE_PERCENT);
+}
+function isWithinPeriodToleranceIndependent(amount, scale) {
+  return Math.abs(amount) <= toleranceForPeriodIndependent(scale);
+}
+
+// Mirrors gst-period-reconciliation.js's comparePeriod().
+function comparePeriodIndependent(month, sideAValue, sideBValue) {
+  const diff = sideAValue - sideBValue;
+  const scale = Math.max(Math.abs(sideAValue), Math.abs(sideBValue));
+  return { month, sideAValue, sideBValue, diff, scale, reconciled: isWithinPeriodToleranceIndependent(diff, scale) };
+}
+
+// Mirrors gst-period-reconciliation.js's reconcilePeriodSeries() --
+// including the adjacent-pair, first-come-first-served spillover-
+// claiming logic. This IS independently reimplemented (unlike Phase 2's
+// clustering or Phase 4's fuzzy pairing) because it's plain deterministic
+// arithmetic+policy, not a statistical/fuzzy judgment call — the exact
+// same reasoning that put Rate Mismatch and single-sheet Wrong Head in
+// the "fully re-derived" category rather than the "facts only" one.
+function reconcilePeriodSeriesIndependent(periods) {
+  const comparisons = periods.map((p) => ({ ...comparePeriodIndependent(p.month, p.sideAValue, p.sideBValue), spilloverPairId: null }));
+
+  const spilloverPairs = [];
+  for (let i = 0; i < comparisons.length - 1; i++) {
+    const a = comparisons[i];
+    const b = comparisons[i + 1];
+    if (a.spilloverPairId !== null || b.spilloverPairId !== null) continue;
+    if (a.reconciled || b.reconciled) continue;
+    if (a.diff === 0 || b.diff === 0) continue;
+    if (Math.sign(a.diff) === Math.sign(b.diff)) continue;
+
+    const net = a.diff + b.diff;
+    const combinedScale = Math.max(a.scale, b.scale);
+    if (!isWithinPeriodToleranceIndependent(net, combinedScale)) continue;
+
+    const pairId = spilloverPairs.length;
+    spilloverPairs.push({ months: [a.month, b.month], diffs: [a.diff, b.diff], net, pairId });
+    a.spilloverPairId = pairId;
+    b.spilloverPairId = pairId;
+  }
+
+  return { comparisons, spilloverPairs };
+}
+
+// Mirrors gst-period-rules.js's checkRule88CThreshold().
+function checkRule88CThresholdIndependent(gstr1Liability, gstr3bLiability) {
+  const excess = gstr1Liability - gstr3bLiability;
+  if (excess <= 0) return { triggered: false };
+  const threshold = Math.min(RULE_88C_FLAT_THRESHOLD, Math.abs(gstr3bLiability) * RULE_88C_PERCENT_THRESHOLD);
+  return { triggered: excess > threshold, excess, threshold };
+}
+
+// Mirrors gst-period-rules.js's buildPeriodFindings() -- same shape,
+// minus the citation text (boilerplate legal prose per pairType, not a
+// computed fact worth comparing field-by-field).
+function buildPeriodFindingsIndependent(pairType, taxHead, periods) {
+  const { comparisons, spilloverPairs } = reconcilePeriodSeriesIndependent(periods);
+  const findings = [];
+  const emittedSpilloverPairIds = new Set();
+
+  for (const c of comparisons) {
+    if (c.reconciled) continue;
+
+    if (c.spilloverPairId !== null) {
+      if (emittedSpilloverPairIds.has(c.spilloverPairId)) continue;
+      emittedSpilloverPairIds.add(c.spilloverPairId);
+      const pair = spilloverPairs.find((p) => p.pairId === c.spilloverPairId);
+      findings.push({ kind: "timing_spillover", pairType, taxHead, months: pair.months, diffs: pair.diffs, net: pair.net });
+      continue;
+    }
+
+    const finding = { kind: "period_difference", pairType, taxHead, month: c.month, sideAValue: c.sideAValue, sideBValue: c.sideBValue, diff: c.diff, scale: c.scale };
+    if (pairType === "gstr1_vs_gstr3b") {
+      const rule88c = checkRule88CThresholdIndependent(c.sideAValue, c.sideBValue);
+      if (rule88c.triggered) finding.rule88c = rule88c;
+    }
+    findings.push(finding);
+  }
+
+  return findings;
+}
+
+// Mirrors gst-period-reconciliation.js's rankRcmPeriodsByMateriality().
+function rankRcmPeriodsByMaterialityIndependent(periods) {
+  const annualTotal = periods.reduce((sum, p) => sum + Math.abs(p.amount), 0);
+  const threshold = annualTotal * PERIOD_RCM_MATERIALITY_PERCENT;
+  return periods.map((p) => ({ month: p.month, amount: p.amount, tier: Math.abs(p.amount) >= threshold ? 1 : 3 }));
+}
+
+function buildRcmFindingsIndependent(periods) {
+  return rankRcmPeriodsByMaterialityIndependent(periods).map((r) => ({ kind: "rcm_liability", month: r.month, amount: r.amount, tier: r.tier }));
+}
+
+function periodFindingKey(f) {
+  if (f.kind === "period_difference") return "diff::" + f.month;
+  if (f.kind === "timing_spillover") return "spillover::" + f.months.join(",");
+  return "unknown::" + JSON.stringify(f);
+}
+
+// One comparison-kind entry from periodSeriesByBlock (gst-period-
+// workflow.js's own raw-series output — the "already-extracted facts"
+// this phase recomputes FROM, same role raw sheet cells play in Phase
+// 1) -> { results, totalChecked, disagreementCount } for JUST this
+// block/taxHead. claimedFindings: the SUBSET of the real periodFindings
+// array sharing this series' (sheetName, blockIndex, taxHead) — the
+// caller (verifyPeriodFindings below) does that filtering, since a real
+// file can have two different blocks sharing the same pairType/taxHead
+// (see gst-period-workflow.js's own docstring).
+function verifyPeriodSeriesFindings(series, claimedFindings) {
+  const recomputedFindings = buildPeriodFindingsIndependent(series.pairType, series.taxHead, series.periods);
+  const claimedByKey = new Map(claimedFindings.map((f) => [periodFindingKey(f), f]));
+  const recomputedByKey = new Map(recomputedFindings.map((f) => [periodFindingKey(f), f]));
+  const allKeys = new Set([...claimedByKey.keys(), ...recomputedByKey.keys()]);
+
+  const results = [];
+  for (const key of allKeys) {
+    const claimed = claimedByKey.get(key) || null;
+    const recomputed = recomputedByKey.get(key) || null;
+    const disagreements = [];
+
+    if (!claimed) {
+      // False negative: independently, this month/pair DOES warrant a
+      // finding, but it's silently missing from the real output.
+      disagreements.push({ field: "missing_from_findings", proposed: null, recomputed });
+    } else if (!recomputed) {
+      // False positive: claimed as a finding, but independently this
+      // month/pair does NOT warrant one (e.g. actually within tolerance).
+      disagreements.push({ field: "should_not_be_flagged", proposed: claimed, recomputed: null });
+    } else if (claimed.kind === "period_difference") {
+      ["sideAValue", "sideBValue", "diff", "scale"].forEach((field) => {
+        const proposedValue = roundTo2Independent(claimed[field]);
+        const recomputedValue = roundTo2Independent(recomputed[field]);
+        if (Math.abs(proposedValue - recomputedValue) > AMOUNT_EPSILON) {
+          disagreements.push({ field, proposed: proposedValue, recomputed: recomputedValue });
+        }
+      });
+      const claimedRule88c = !!(claimed.rule88c && claimed.rule88c.triggered);
+      const recomputedRule88c = !!(recomputed.rule88c && recomputed.rule88c.triggered);
+      if (claimedRule88c !== recomputedRule88c) {
+        disagreements.push({ field: "rule88c.triggered", proposed: claimedRule88c, recomputed: recomputedRule88c });
+      }
+    } else if (claimed.kind === "timing_spillover") {
+      const proposedNet = roundTo2Independent(claimed.net);
+      const recomputedNet = roundTo2Independent(recomputed.net);
+      if (Math.abs(proposedNet - recomputedNet) > AMOUNT_EPSILON) {
+        disagreements.push({ field: "net", proposed: proposedNet, recomputed: recomputedNet });
+      }
+    }
+
+    results.push({
+      sheetName: series.sheetName,
+      blockIndex: series.blockIndex,
+      pairType: series.pairType,
+      taxHead: series.taxHead,
+      findingKey: key,
+      status: disagreements.length === 0 ? "verified" : "disagreement",
+      disagreements,
+    });
+  }
+
+  return results;
+}
+
+// periodFindings: gst-period-workflow.js's own periodFindings output
+// (each finding already tagged with sheetName/blockIndex).
+// periodSeriesByBlock: gst-period-workflow.js's own raw-series output.
+function verifyPeriodFindings(periodFindings, periodSeriesByBlock) {
+  const claimedByBlockKey = new Map();
+  (periodFindings || []).forEach((f) => {
+    const key = f.sheetName + "::" + f.blockIndex + "::" + f.taxHead;
+    if (!claimedByBlockKey.has(key)) claimedByBlockKey.set(key, []);
+    claimedByBlockKey.get(key).push(f);
+  });
+
+  const results = [];
+  (periodSeriesByBlock || [])
+    .filter((s) => s.kind === "comparison")
+    .forEach((series) => {
+      const key = series.sheetName + "::" + series.blockIndex + "::" + series.taxHead;
+      const claimed = claimedByBlockKey.get(key) || [];
+      results.push(...verifyPeriodSeriesFindings(series, claimed));
+    });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
+// rcmFindings: gst-period-workflow.js's own rcmFindings output (each
+// finding tagged with sheetName/blockIndex).
+// periodSeriesByBlock: gst-period-workflow.js's own raw-series output.
+function verifyRcmPeriodFindings(rcmFindings, periodSeriesByBlock) {
+  const claimedByBlockKey = new Map();
+  (rcmFindings || []).forEach((f) => {
+    const key = f.sheetName + "::" + f.blockIndex;
+    if (!claimedByBlockKey.has(key)) claimedByBlockKey.set(key, []);
+    claimedByBlockKey.get(key).push(f);
+  });
+
+  const results = [];
+  (periodSeriesByBlock || [])
+    .filter((s) => s.kind === "rcm")
+    .forEach((series) => {
+      const key = series.sheetName + "::" + series.blockIndex;
+      const claimed = claimedByBlockKey.get(key) || [];
+      const recomputed = buildRcmFindingsIndependent(series.periods);
+
+      const claimedByMonth = new Map(claimed.map((f) => [f.month, f]));
+      const recomputedByMonth = new Map(recomputed.map((f) => [f.month, f]));
+      const allMonths = new Set([...claimedByMonth.keys(), ...recomputedByMonth.keys()]);
+
+      for (const month of allMonths) {
+        const c = claimedByMonth.get(month) || null;
+        const r = recomputedByMonth.get(month) || null;
+        const disagreements = [];
+
+        if (!c) {
+          disagreements.push({ field: "missing_from_findings", proposed: null, recomputed: r });
+        } else if (!r) {
+          disagreements.push({ field: "should_not_be_flagged", proposed: c, recomputed: null });
+        } else {
+          const proposedAmount = roundTo2Independent(c.amount);
+          const recomputedAmount = roundTo2Independent(r.amount);
+          if (Math.abs(proposedAmount - recomputedAmount) > AMOUNT_EPSILON) {
+            disagreements.push({ field: "amount", proposed: proposedAmount, recomputed: recomputedAmount });
+          }
+          if (c.tier !== r.tier) {
+            disagreements.push({ field: "tier", proposed: c.tier, recomputed: r.tier });
+          }
+        }
+
+        results.push({
+          sheetName: series.sheetName,
+          blockIndex: series.blockIndex,
+          month,
+          status: disagreements.length === 0 ? "verified" : "disagreement",
+          disagreements,
+        });
+      }
+    });
+
+  return {
+    results,
+    totalChecked: results.length,
+    disagreementCount: results.filter((r) => r.status === "disagreement").length,
+  };
+}
+
+// proposal: gst-period-workflow.js's computeGstPeriodReconciliation()
+// output ({ periodFindings, rcmFindings, periodSeriesByBlock, ... }) --
+// the same object mentor-gst-period-reconciliation-ui.js already builds.
+function verifyGstPeriodReconciliation(proposal) {
+  const periodFindingsVerification = verifyPeriodFindings(proposal.periodFindings || [], proposal.periodSeriesByBlock || []);
+  const rcmFindingsVerification = verifyRcmPeriodFindings(proposal.rcmFindings || [], proposal.periodSeriesByBlock || []);
+  return {
+    periodFindingsVerification,
+    rcmFindingsVerification,
+    totalChecked: periodFindingsVerification.totalChecked + rcmFindingsVerification.totalChecked,
+    disagreementCount: periodFindingsVerification.disagreementCount + rcmFindingsVerification.disagreementCount,
+  };
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     verifyVendorReconciliation,
@@ -903,5 +1205,13 @@ if (typeof module !== "undefined" && module.exports) {
     verifyRcmBySource,
     readReverseChargeFlagIndependent,
     matchRcmKeywordIndependent,
+    verifyGstPeriodReconciliation,
+    verifyPeriodFindings,
+    verifyRcmPeriodFindings,
+    comparePeriodIndependent,
+    reconcilePeriodSeriesIndependent,
+    checkRule88CThresholdIndependent,
+    buildPeriodFindingsIndependent,
+    rankRcmPeriodsByMaterialityIndependent,
   };
 }

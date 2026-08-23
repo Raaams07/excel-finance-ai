@@ -62,6 +62,7 @@
     "test:gst-reconciliation-ui": "node src/taskpane/mentor-gst-reconciliation-ui-test.js",
     "test:gst-row-reference": "node src/taskpane/gst-report-writer-row-reference-test.js",
     "test:gst-explain-reasons": "node src/taskpane/gst-report-writer-explain-reasons-test.js",
+    "test:gst-period-reconciliation-ui": "node src/taskpane/mentor-gst-period-reconciliation-ui-test.js",
     "test:gst-suggestions-proxy": "node server/mentor-suggestions-proxy-test.js",
     "gst-suggestions-proxy": "node server/mentor-suggestions-proxy.js",
     "validate": "office-addin-manifest validate manifest.xml",

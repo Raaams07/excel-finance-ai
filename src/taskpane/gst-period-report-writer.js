@@ -72,7 +72,7 @@
 const { writeReportSheet } = require("./gst-report-writer.js");
 const { RECONCILIATION_REASONS } = require("../gst-reconciliation/reconciliation-reason-list.js");
 
-const GST_PERIOD_REPORT_SHEET_NAMES = ["GST Period - Differences", "GST Period - Spillover", "GST Period - RCM"];
+const GST_PERIOD_REPORT_SHEET_NAMES = ["GST Period - Differences", "GST Period - Spillover", "GST Period - RCM", "GST Period - Verification Flags"];
 
 const DIFFERENCES_HEADERS = ["Pair", "Tax Head", "Month", "Side A", "Side B", "Difference", "Rule 88C", "Legal Basis"];
 const DIFFERENCES_RUPEE_COLUMNS = [3, 4, 5];
@@ -85,6 +85,23 @@ const SPILLOVER_KEY_COLUMNS = [0, 1, 2]; // Pair + Tax Head + Month A
 const RCM_HEADERS = ["Month", "RCM Liability", "Priority Tier", "Legal Basis"];
 const RCM_RUPEE_COLUMNS = [1];
 const RCM_KEY_COLUMNS = [0]; // Month
+
+const VERIFICATION_FLAGS_HEADERS = ["Sheet", "Block", "Finding Type", "Reference", "What Disagrees", "Proposed", "Recomputed"];
+const VERIFICATION_FLAGS_RUPEE_COLUMNS = [5, 6]; // numeric for amount disagreements; a tier/trigger row holds text here instead, which Excel just displays as-is under a currency format
+const VERIFICATION_FLAGS_KEY_COLUMNS = [0, 1, 2, 3]; // Sheet + Block + Finding Type + Reference
+
+const PERIOD_VERIFICATION_FIELD_LABELS = {
+  sideAValue: "Side A",
+  sideBValue: "Side B",
+  diff: "Difference",
+  scale: "Scale",
+  net: "Net (combined)",
+  "rule88c.triggered": "Rule 88C Triggered",
+  amount: "RCM Amount",
+  tier: "Priority Tier",
+  missing_from_findings: "Should be flagged but is missing from the findings",
+  should_not_be_flagged: "Flagged, but not supported by the raw series data",
+};
 
 function roundTo2(n) {
   return Math.round((n + Number.EPSILON) * 100) / 100;
@@ -128,6 +145,49 @@ const SPILLOVER_EXPLANATION = [
   "Still worth confirming with the client which period is actually correct, and that the correction window hasn't already closed — this sheet flags the PATTERN, not a conclusion.",
 ];
 
+// value: a disagreement's proposed/recomputed side -- either a plain
+// scalar (a number or a boolean) or, for missing_from_findings/
+// should_not_be_flagged, a whole finding object (finding-verifier.js's
+// own recomputed/claimed finding) that needs a readable summary rather
+// than a raw object dump.
+function formatPeriodVerificationValue(value) {
+  if (value === null || value === undefined) return "(none)";
+  if (typeof value === "object") {
+    if (value.kind === "period_difference") return "period_difference: " + value.month + ", diff ₹" + roundTo2(value.diff);
+    if (value.kind === "timing_spillover") return "timing_spillover: " + value.months.join("/") + ", net ₹" + roundTo2(value.net);
+    if (value.kind === "rcm_liability") return "rcm_liability: " + value.month + ", ₹" + roundTo2(value.amount) + ", tier " + value.tier;
+    return JSON.stringify(value);
+  }
+  return value;
+}
+
+// periodFindingsVerification/rcmFindingsVerification: finding-verifier.js's
+// verifyGstPeriodReconciliation() output's own two sub-results.
+function periodVerificationFlagRows(periodFindingsVerification, rcmFindingsVerification) {
+  const rows = [];
+  (periodFindingsVerification.results || []).forEach((r) => {
+    if (r.status !== "disagreement") return;
+    r.disagreements.forEach((d) => {
+      rows.push([
+        r.sheetName,
+        r.blockIndex,
+        "Period Comparison (" + r.pairType + ")",
+        r.taxHead + " / " + r.findingKey,
+        PERIOD_VERIFICATION_FIELD_LABELS[d.field] || d.field,
+        formatPeriodVerificationValue(d.proposed),
+        formatPeriodVerificationValue(d.recomputed),
+      ]);
+    });
+  });
+  (rcmFindingsVerification.results || []).forEach((r) => {
+    if (r.status !== "disagreement") return;
+    r.disagreements.forEach((d) => {
+      rows.push([r.sheetName, r.blockIndex, "RCM", r.month, PERIOD_VERIFICATION_FIELD_LABELS[d.field] || d.field, formatPeriodVerificationValue(d.proposed), formatPeriodVerificationValue(d.recomputed)]);
+    });
+  });
+  return rows;
+}
+
 const RCM_EXPLANATION = [
   "GST Period - RCM — the standalone Reverse Charge Mechanism liability series (no comparison pair exists for this block; see gst-period-reconciliation.js's own docstring for why). Every month is listed, not just large ones — RCM liability is a real, deliberately reported figure, never accumulated rounding noise, so there's nothing here to filter out as noise.",
   "Section 9(3)/9(4) CGST Act, Section 5(3)/5(4) IGST Act — the RECIPIENT (not the supplier) is liable to pay this tax. Same legal basis as this codebase's existing GSTR-2A-vs-Books RCM detection (rcm-detector.js).",
@@ -154,19 +214,40 @@ async function writeGstPeriodRcmSheet(context, rcmFindings) {
   return writeReportSheet(context, "GST Period - RCM", explanation, RCM_HEADERS, rows, RCM_KEY_COLUMNS, RCM_RUPEE_COLUMNS);
 }
 
-// data: { periodFindings, rcmFindings }
+// verification: finding-verifier.js's verifyGstPeriodReconciliation()
+// output ({ periodFindingsVerification, rcmFindingsVerification, ... }).
+// Independent, deterministic re-check of the three sheets above — see
+// finding-verifier.js's own docstring, Phase 6 section, for exactly what
+// is and isn't independently re-derived.
+async function writeGstPeriodVerificationFlagsSheet(context, verification) {
+  const explanation = [
+    "Independent, deterministic re-check of the findings on 'GST Period - Differences', 'GST Period - Spillover', and 'GST Period - RCM' (see finding-verifier.js) — every figure here is recomputed from the same already-extracted monthly series using separately written tolerance/spillover/Rule-88C/RCM-tier logic, not by re-running gst-period-reconciliation.js/gst-period-rules.js themselves.",
+    "This sheet should normally be EMPTY. A row here means MENTOR's own proposal and its independent recheck disagree on a fact that should be unambiguous (a difference, a Rule 88C trigger, a spillover net, an RCM tier) — investigate before trusting either side.",
+    "Not auto-resolved — MENTOR does not decide which side is right.",
+  ];
+  const rows = periodVerificationFlagRows(
+    (verification && verification.periodFindingsVerification) || { results: [] },
+    (verification && verification.rcmFindingsVerification) || { results: [] }
+  );
+  return writeReportSheet(context, "GST Period - Verification Flags", explanation, VERIFICATION_FLAGS_HEADERS, rows, VERIFICATION_FLAGS_KEY_COLUMNS, VERIFICATION_FLAGS_RUPEE_COLUMNS);
+}
+
+// data: { periodFindings, rcmFindings, verification }
 // periodFindings: the CONCATENATION of every gst-period-rules.js
 // buildPeriodFindings(pairType, taxHead, periods) call the caller has
 // already run — once per (pair type x tax head) combination present in
 // the workbook (e.g. gstr1_vs_gstr3b/CGST, gstr1_vs_gstr3b/SGST,
 // gstr1_vs_books/CGST, ... ). This file does not call buildPeriodFindings
 // itself and has no opinion about which blocks/columns exist in a given
-// workbook — that's the not-yet-built segmenter-to-periods bridge (see
-// this file's own docstring).
+// workbook — see mentor-gst-period-reconciliation-ui.js for the live
+// scan-and-propose bridge that produces this data.
 // rcmFindings: buildRcmFindings(periods) output for the workbook's RCM
 // sub-block, or [] if none exists.
+// verification: finding-verifier.js's verifyGstPeriodReconciliation()
+// output, or undefined/omitted (produces an empty Verification Flags
+// sheet rather than throwing).
 //
-// -> { differences: writeReportSheet()'s result, spillover: ditto, rcm: ditto }
+// -> { differences: writeReportSheet()'s result, spillover: ditto, rcm: ditto, verificationFlags: ditto }
 async function writeGstPeriodReconciliationReport(context, data) {
   const periodFindings = (data && data.periodFindings) || [];
   const rcmFindings = (data && data.rcmFindings) || [];
@@ -174,8 +255,9 @@ async function writeGstPeriodReconciliationReport(context, data) {
   const differences = await writeGstPeriodDifferencesSheet(context, periodFindings);
   const spillover = await writeGstPeriodSpilloverSheet(context, periodFindings);
   const rcm = await writeGstPeriodRcmSheet(context, rcmFindings);
+  const verificationFlags = await writeGstPeriodVerificationFlagsSheet(context, data && data.verification);
 
-  return { differences, spillover, rcm };
+  return { differences, spillover, rcm, verificationFlags };
 }
 
 if (typeof module !== "undefined" && module.exports) {
@@ -185,12 +267,16 @@ if (typeof module !== "undefined" && module.exports) {
     DIFFERENCES_HEADERS,
     SPILLOVER_HEADERS,
     RCM_HEADERS,
+    VERIFICATION_FLAGS_HEADERS,
     periodDifferenceRow,
     spilloverRow,
     rcmLiabilityRow,
+    periodVerificationFlagRows,
+    formatPeriodVerificationValue,
     writeGstPeriodDifferencesSheet,
     writeGstPeriodSpilloverSheet,
     writeGstPeriodRcmSheet,
+    writeGstPeriodVerificationFlagsSheet,
     writeGstPeriodReconciliationReport,
   };
 }

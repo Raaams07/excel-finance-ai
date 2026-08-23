@@ -79,6 +79,33 @@ function runRealWholeWorkbook() {
   assert(result.periodFindings.some((f) => f.kind === "period_difference" && f.month === "June"), "the real June credit-note difference surfaces through the full pipeline");
   assert(result.rcmFindings.length === 12, "all 12 real RCM months surface through the full pipeline");
 
+  assert(
+    result.periodFindings.every((f) => typeof f.sheetName === "string" && typeof f.blockIndex === "number"),
+    "every period finding is tagged with the sheetName/blockIndex it came from -- needed to tell INWARDS's two coexisting GSTR-3B-vs-Books blocks apart"
+  );
+  assert(
+    result.rcmFindings.every((f) => typeof f.sheetName === "string" && typeof f.blockIndex === "number"),
+    "every RCM finding is likewise tagged with its originating block"
+  );
+
+  const inwardsComparisonBlockIndices = new Set(inwardsBlocks.filter((b) => b.role === "comparison").map((b) => b.blockIndex));
+  const inwardsGstr3bVsBooksFindingBlockIndices = new Set(
+    result.periodFindings.filter((f) => f.sheetName === "INWARDS" && f.pairType === "gstr3b_vs_books").map((f) => f.blockIndex)
+  );
+  assert(
+    inwardsGstr3bVsBooksFindingBlockIndices.size === 2 && [...inwardsGstr3bVsBooksFindingBlockIndices].every((i) => inwardsComparisonBlockIndices.has(i)),
+    "findings from INWARDS's two coexisting GSTR-3B-vs-Books blocks carry their own distinct blockIndex, not collapsed into one"
+  );
+
+  assert(Array.isArray(result.periodSeriesByBlock) && result.periodSeriesByBlock.length > 0, "periodSeriesByBlock exposes the raw per-block series");
+  const outwardsGstr1Vs3bSeries = result.periodSeriesByBlock.find((s) => s.sheetName === "OUTWARDS" && s.pairType === "gstr1_vs_gstr3b" && s.taxHead === "CGST");
+  assert(!!outwardsGstr1Vs3bSeries && Array.isArray(outwardsGstr1Vs3bSeries.periods) && outwardsGstr1Vs3bSeries.periods.length === 12, "a real comparison series (OUTWARDS GSTR-1-vs-GSTR-3B CGST) carries all 12 months' raw sideA/sideB values, not just the flagged ones");
+  const juneEntry = outwardsGstr1Vs3bSeries.periods.find((p) => p.month === "June");
+  assert(!!juneEntry && typeof juneEntry.sideAValue === "number" && typeof juneEntry.sideBValue === "number", "each period entry carries real numeric sideAValue/sideBValue");
+
+  const inwardsRcmSeries = result.periodSeriesByBlock.find((s) => s.sheetName === "INWARDS" && s.kind === "rcm");
+  assert(!!inwardsRcmSeries && inwardsRcmSeries.periods.length === 12, "the real RCM series' raw periods (all 12 months) are exposed too");
+
   console.log("");
 }
 

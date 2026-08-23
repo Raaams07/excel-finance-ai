@@ -39,6 +39,7 @@
  */
 
 const { computeGstPeriodReconciliation } = require("../gst-reconciliation/gst-period-workflow.js");
+const { verifyGstPeriodReconciliation } = require("../gst-reconciliation/finding-verifier.js");
 const { writeGstPeriodReconciliationReport, GST_PERIOD_REPORT_SHEET_NAMES } = require("./gst-period-report-writer.js");
 const { computeGstSourceDataHashForSheets } = require("./gst-source-data-hash.js");
 const { MENTOR_OWNED_SHEET_NAMES } = require("./mentor-sheet-memory-ui.js");
@@ -110,6 +111,18 @@ async function mentorScanForGstPeriodReconciliation() {
         );
       });
 
+      // Independent, deterministic re-check of this proposal's own
+      // findings (finding-verifier.js's Phase 6) -- computed alongside
+      // the proposal itself, before any hasContent/hash short-circuit
+      // below, so it's always available on the SAME proposal object
+      // whether the card is about to be shown fresh or read back later.
+      proposal.verification = verifyGstPeriodReconciliation(proposal);
+      if (proposal.verification.disagreementCount > 0) {
+        console.error(
+          "MENTOR GST period reconciliation: " + proposal.verification.disagreementCount + " independent verification disagreement(s) found -- see 'GST Period - Verification Flags' once generated"
+        );
+      }
+
       if (!proposal.hasContent) {
         console.log("MENTOR GST period reconciliation: no GSTR-1/3B/Books-shaped block recognized this scan");
         return;
@@ -152,7 +165,8 @@ function mentorSummarizeGstPeriodProposal(proposal) {
   const rcmCount = proposal.rcmFindings.length;
   const recognizedBlockCount = proposal.blockSummary.filter((b) => b.role === "comparison" || b.role === "rcm").length;
   const unknownBlockCount = proposal.blockSummary.filter((b) => b.role === "unknown").length;
-  return { differenceCount, spilloverCount, rcmCount, recognizedBlockCount, unknownBlockCount };
+  const verificationDisagreementCount = proposal.verification ? proposal.verification.disagreementCount : 0;
+  return { differenceCount, spilloverCount, rcmCount, recognizedBlockCount, unknownBlockCount, verificationDisagreementCount };
 }
 
 function mentorShowGstPeriodProposalCard(proposal) {
@@ -176,6 +190,15 @@ function mentorShowGstPeriodProposalCard(proposal) {
     : "Nothing is filed or claimed — these are proposed for your review.";
 
   let html = "<div style=\"font-family:'Inter','Segoe UI',sans-serif;background:#FFFFFF;border:1px solid var(--line);border-left:4px solid " + accent + ";padding:10px 10px 10px 12px;border-radius:6px;font-size:12px;line-height:1.5;color:var(--ink);\">";
+  // A verification disagreement is a flag about MENTOR's own output, not
+  // a client-data finding -- same red-flagged treatment as the 2A-vs-
+  // Books workflow's "Verification Disagreement" sidebar section, shown
+  // ahead of the ordinary summary line for the same reason.
+  if (summary.verificationDisagreementCount > 0) {
+    html +=
+      "<div style='background:var(--red-bg);border-left:3px solid var(--red);border-radius:4px;padding:6px 8px;margin-bottom:8px;color:var(--red);'>⚠ " +
+      summary.verificationDisagreementCount + " independent verification disagreement(s) found — MENTOR's own proposed findings and a separately-coded recheck disagree on a fact that should be unambiguous. See 'GST Period - Verification Flags' once generated.</div>";
+  }
   html += "<div style='margin-bottom:8px;'>" + mentorGstPeriodEscapeHtml(message) + "</div>";
   html += "<div style='color:var(--ink-soft);margin-bottom:8px;'>" + actionVerb + " the review sheets (GST Period - Differences, GST Period - Spillover, GST Period - RCM)? " + mentorGstPeriodEscapeHtml(regenerateNote) + "</div>";
   html += "<div>";
@@ -209,6 +232,7 @@ window.mentorAcceptGstPeriodReconciliation = async function () {
       await writeGstPeriodReconciliationReport(context, {
         periodFindings: proposal.periodFindings,
         rcmFindings: proposal.rcmFindings,
+        verification: proposal.verification,
       });
 
       // Only recorded after a SUCCESSFUL write, so a failed generation

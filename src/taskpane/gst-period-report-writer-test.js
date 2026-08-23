@@ -27,11 +27,16 @@ const {
   DIFFERENCES_HEADERS,
   SPILLOVER_HEADERS,
   RCM_HEADERS,
+  VERIFICATION_FLAGS_HEADERS,
   periodDifferenceRow,
   spilloverRow,
   rcmLiabilityRow,
+  periodVerificationFlagRows,
+  formatPeriodVerificationValue,
 } = require("./gst-period-report-writer.js");
 const { buildPeriodFindings, buildRcmFindings } = require("../gst-reconciliation/gst-period-rules.js");
+const { computeGstPeriodReconciliation } = require("../gst-reconciliation/gst-period-workflow.js");
+const { verifyGstPeriodReconciliation } = require("../gst-reconciliation/finding-verifier.js");
 const { readWorkbookSheets } = require("../sheet-classifier/xlsx-test-helper.js");
 const { RECONCILIATION_REASONS } = require("../gst-reconciliation/reconciliation-reason-list.js");
 
@@ -125,10 +130,97 @@ function runSharedReasonList() {
   console.log("");
 }
 
+function runVerificationFlagRowsSyntheticShapes() {
+  console.log("-- Verification Flags row shapes (synthetic, planted disagreements) --\n");
+
+  const periodFindingsVerification = {
+    results: [
+      {
+        sheetName: "INWARDS",
+        blockIndex: 0,
+        pairType: "gstr3b_vs_books",
+        taxHead: "CGST",
+        findingKey: "diff::Feb",
+        status: "disagreement",
+        disagreements: [{ field: "diff", proposed: 9999, recomputed: 5000 }],
+      },
+      {
+        sheetName: "INWARDS",
+        blockIndex: 0,
+        pairType: "gstr3b_vs_books",
+        taxHead: "CGST",
+        findingKey: "diff::Mar",
+        status: "disagreement",
+        disagreements: [{ field: "missing_from_findings", proposed: null, recomputed: { kind: "period_difference", month: "Mar", diff: 4200 } }],
+      },
+    ],
+  };
+  const rcmFindingsVerification = {
+    results: [
+      {
+        sheetName: "INWARDS",
+        blockIndex: 1,
+        month: "Jan",
+        status: "disagreement",
+        disagreements: [{ field: "tier", proposed: 1, recomputed: 3 }],
+      },
+    ],
+  };
+
+  const rows = periodVerificationFlagRows(periodFindingsVerification, rcmFindingsVerification);
+  assert(rows.length === 3, "one row per (result, disagreement) pair, flattened across both period and RCM verification");
+  assert(rows.every((r) => r.length === VERIFICATION_FLAGS_HEADERS.length), "every row matches VERIFICATION_FLAGS_HEADERS' column count");
+
+  const diffRow = rows.find((r) => r[4] === "Difference");
+  assert(!!diffRow && diffRow[0] === "INWARDS" && diffRow[2] === "Period Comparison (gstr3b_vs_books)" && diffRow[5] === 9999 && diffRow[6] === 5000, "a corrupted-field row carries the sheet/finding-type/proposed/recomputed correctly");
+
+  const missingRow = rows.find((r) => r[4] === "Should be flagged but is missing from the findings");
+  assert(!!missingRow && String(missingRow[6]).indexOf("Mar") !== -1, "a missing_from_findings row's recomputed value is a readable summary of the missed finding, not a raw object dump");
+
+  const tierRow = rows.find((r) => r[2] === "RCM");
+  assert(!!tierRow && tierRow[3] === "Jan" && tierRow[5] === 1 && tierRow[6] === 3, "an RCM tier disagreement row is distinguished by Finding Type='RCM' and uses the month as its Reference");
+
+  console.log("");
+}
+
+function runVerificationFlagRowsFormatting() {
+  console.log("-- formatPeriodVerificationValue: readable summaries, not raw object dumps --\n");
+
+  assert(formatPeriodVerificationValue(null) === "(none)", "null formats as '(none)'");
+  assert(formatPeriodVerificationValue(42) === 42, "a plain number passes through unchanged");
+  assert(formatPeriodVerificationValue(true) === true, "a plain boolean passes through unchanged");
+  assert(formatPeriodVerificationValue({ kind: "period_difference", month: "Mar", diff: 4200 }).indexOf("Mar") !== -1, "a period_difference object summarizes its month");
+  assert(formatPeriodVerificationValue({ kind: "timing_spillover", months: ["Nov", "Dec"], net: 3 }).indexOf("Nov/Dec") !== -1, "a timing_spillover object summarizes its month pair");
+  assert(formatPeriodVerificationValue({ kind: "rcm_liability", month: "Jan", amount: 500, tier: 3 }).indexOf("tier 3") !== -1, "an rcm_liability object summarizes its tier");
+
+  console.log("");
+}
+
+function runVerificationFlagRowsAgainstRealFile() {
+  if (!fs.existsSync(REAL_FILE)) {
+    console.log("-- Real file not present in this environment -- skipping Verification Flags real-file check --\n");
+    return;
+  }
+
+  console.log("-- Verification Flags rows against the REAL client file: correctly EMPTY (zero real disagreements) --\n");
+
+  const sheets = readWorkbookSheets(REAL_FILE);
+  const proposal = computeGstPeriodReconciliation(sheets);
+  const verification = verifyGstPeriodReconciliation(proposal);
+
+  const rows = periodVerificationFlagRows(verification.periodFindingsVerification, verification.rcmFindingsVerification);
+  assert(rows.length === 0, "the real workbook's own findings are all independently verified as correct, so the report sheet's rows are correctly empty -- not a placeholder, an actual reflection of zero disagreements");
+
+  console.log("");
+}
+
 function run() {
   runSyntheticRowShapes();
   runRealFindings();
   runSharedReasonList();
+  runVerificationFlagRowsSyntheticShapes();
+  runVerificationFlagRowsFormatting();
+  runVerificationFlagRowsAgainstRealFile();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);
