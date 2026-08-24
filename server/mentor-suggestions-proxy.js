@@ -30,6 +30,8 @@ const fs = require("fs");
 const path = require("path");
 const { screenVendorsForIneligibleItc, callAnthropicApi } = require("./anthropic-vendor-itc-screening.js");
 const { mockScreenVendors } = require("./mock-vendor-itc-screening.js");
+const { screenSheetRole, callAnthropicApi: callAnthropicApiForSheetRole } = require("./anthropic-sheet-role-screening.js");
+const { mockScreenSheetRole } = require("./mock-sheet-role-screening.js");
 const { ColumnPatternStore } = require("./column-pattern-store.js");
 const { SheetLabelPatternStore } = require("./sheet-label-pattern-store.js");
 const { normalizeCandidateHeaders } = require("../src/gst-reconciliation/column-pattern-key.js");
@@ -119,6 +121,12 @@ function validateSheetLabelPatternRememberBody(body) {
   return null;
 }
 
+function validateSheetRoleInterpretationBody(body) {
+  if (!body || typeof body.sheetName !== "string" || !body.sheetName.trim()) return "`sheetName` must be a non-empty string";
+  if (typeof body.description !== "string" || !body.description.trim()) return "`description` must be a non-empty string";
+  return null;
+}
+
 const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin;
 
@@ -202,6 +210,35 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, sheetLabelPatternStore.remember(parsedBody.structuralSignature, parsedBody.label), origin);
     } catch (error) {
       sendJson(res, 400, { error: "request body is not valid JSON" }, origin);
+    }
+    return;
+  }
+
+  // Sheet-role interpretation — maps a user's own free-text description of
+  // an unrecognized sheet to the closest role MENTOR has reconciliation
+  // logic for (see anthropic-sheet-role-screening.js), or reports
+  // "unsupported". Independent of the vendor-suggestions endpoint below;
+  // never receives sheet data, only the sheet's name and the user's own
+  // typed description.
+  if (req.method === "POST" && req.url === "/api/sheet-role-interpretation") {
+    try {
+      const parsedBody = JSON.parse(await readRequestBody(req));
+      const validationError = validateSheetRoleInterpretationBody(parsedBody);
+      if (validationError) {
+        sendJson(res, 400, { error: validationError }, origin);
+        return;
+      }
+
+      console.log("MENTOR suggestions proxy: interpreting sheet role for '" + parsedBody.sheetName + "' — mode: " + (MOCK_MODE ? "MOCK (no real LLM call)" : "LIVE (calling Anthropic)"));
+
+      const result = MOCK_MODE
+        ? mockScreenSheetRole(parsedBody.sheetName, parsedBody.description)
+        : await screenSheetRole(parsedBody.sheetName, parsedBody.description, (requestBody) => callAnthropicApiForSheetRole(requestBody, API_KEY));
+
+      sendJson(res, 200, result, origin);
+    } catch (error) {
+      console.error("MENTOR suggestions proxy error (sheet-role-interpretation):", error);
+      sendJson(res, 500, { error: error.message }, origin);
     }
     return;
   }

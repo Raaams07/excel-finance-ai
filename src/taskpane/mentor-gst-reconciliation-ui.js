@@ -41,6 +41,7 @@ const { writeGstReconciliationReport, GST_REPORT_SHEET_NAMES, GST_EXPLAIN_SHEET_
 const { extractDistinctVendors } = require("./ineligible-itc-vendor-extraction.js");
 const { MENTOR_OWNED_SHEET_NAMES } = require("./mentor-sheet-memory-ui.js");
 const { mentorResolveGstColumns, mentorShowColumnMemoryQueue, mentorHideColumnMemoryQueue, COLUMN_MEMORY_SHEET_NAME } = require("./mentor-column-memory-ui.js");
+const { applyGstRoleOverrides, identifyUnresolvedGstinSheets, mentorShowGstRoleInterpretationPrompt, mentorHideGstRoleInterpretationPrompt } = require("./mentor-gst-role-interpretation-ui.js");
 const { mentorExplainGstSummaryRow } = require("./mentor-gst-summary-explain.js");
 
 // Local proxy server (server/mentor-suggestions-proxy.js) — holds the
@@ -185,16 +186,25 @@ async function mentorScanForGstReconciliation() {
         }
       }
 
-      const roleResults = recognizeGstSheets(rawSheets);
+      const rawRoleResults = recognizeGstSheets(rawSheets);
+      const roleResults = await applyGstRoleOverrides(context, rawRoleResults);
       for (const [name, r] of Object.entries(roleResults)) {
-        console.log("MENTOR GST reconciliation: '" + name + "' -> role: " + r.role + " (confidence: " + r.confidence + ")");
+        console.log("MENTOR GST reconciliation: '" + name + "' -> role: " + r.role + " (confidence: " + r.confidence + (r.overridden ? ", user-confirmed" : "") + ")");
       }
 
       const workflow = identifyGstWorkflow(roleResults);
       if (!workflow || workflow.workflowId !== "gstr2a_vs_books") {
-        console.log("MENTOR GST reconciliation: no complete workflow recognized this scan");
+        const unresolvedGstinSheets = identifyUnresolvedGstinSheets(roleResults);
+        if (unresolvedGstinSheets.length > 0) {
+          console.log("MENTOR GST reconciliation: no complete workflow recognized — inviting the user to describe " + unresolvedGstinSheets.length + " unrecognized GSTIN-shaped sheet(s): " + unresolvedGstinSheets.join(", "));
+          mentorShowGstRoleInterpretationPrompt(unresolvedGstinSheets, mentorScanForGstReconciliation);
+        } else {
+          mentorHideGstRoleInterpretationPrompt();
+          console.log("MENTOR GST reconciliation: no complete workflow recognized this scan");
+        }
         return;
       }
+      mentorHideGstRoleInterpretationPrompt(); // a workflow is now complete — any leftover role-interpretation prompt is stale
 
       const gstr2aSheet = workflow.sheets.gstr2a;
       const booksSheet = workflow.sheets.purchaseRegister;

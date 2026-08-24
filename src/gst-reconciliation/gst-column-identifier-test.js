@@ -132,12 +132,66 @@ function runNewRateField() {
   console.log("");
 }
 
+function runTaxAmountField() {
+  console.log("-- New 'taxAmount' field (GSTR-2B's combined tax figure) --\n");
+
+  const values = [
+    ["GSTIN of supplier", "Taxable Value (₹)", "Tax Amount"],
+    ["29AAAPL2356Q1Z8", 10000, 1800],
+  ];
+  const result = identify(values);
+
+  assert(result.taxAmount === 2, "'Tax Amount' header identified as the combined tax column");
+  assert(result.candidates.taxAmount.length === 1 && result.candidates.taxAmount[0] === 2, "taxAmount candidates populated the same way as every other header-based field");
+
+  const impgValues = [
+    ["GSTIN of supplier", "Trade/Legal name", "Amount of tax (₹)"],
+    ["29AAAPL2356Q1Z8", "Vendor", 1800],
+  ];
+  const impgResult = identify(impgValues);
+  assert(impgResult.taxAmount === 2, "'Amount of tax' (IMPG/IMPGSEZ phrasing) also identified as the combined tax column");
+
+  const splitTaxValues = [
+    ["GSTIN", "Taxable Value", "IGST", "CGST", "SGST"],
+    ["29AAAPL2356Q1Z8", 10000, 1800, 0, 0],
+  ];
+  const splitResult = identify(splitTaxValues);
+  assert(splitResult.taxAmount === null, "an ordinary split IGST/CGST/SGST sheet does NOT get misread as having a combined taxAmount column");
+
+  console.log("");
+}
+
+function runPeriodTrackingFields() {
+  console.log("-- New 'getInPeriod'/'reconcileInPeriod' fields (2B-reconciliation timing columns) --\n");
+
+  const values = [
+    ["GSTIN", "Taxable Value", "Get in period", "Reconcile in period"],
+    ["29AAAPL2356Q1Z8", 10000, "Apr-24", "May-24"],
+  ];
+  const result = identify(values);
+
+  assert(result.getInPeriod === 2, "'Get in period' header identified");
+  assert(result.reconcileInPeriod === 3, "'Reconcile in period' header identified");
+  assert(result.candidates.getInPeriod.length === 1 && result.candidates.reconcileInPeriod.length === 1, "both populate candidates the same way as every other header-based field");
+
+  const noPeriodValues = [
+    ["GSTIN", "Taxable Value", "CGST", "SGST"],
+    ["29AAAPL2356Q1Z8", 10000, 900, 900],
+  ];
+  const noPeriodResult = identify(noPeriodValues);
+  assert(noPeriodResult.getInPeriod === null && noPeriodResult.reconcileInPeriod === null, "neither column present -> both null, not an error");
+
+  console.log("");
+}
+
 function run() {
   runSingleMatchStaysUnambiguous();
   runTallyBugRegression();
   runZeroMatch();
   runGstinNearTie();
   runNewRateField();
+  runTaxAmountField();
+  runPeriodTrackingFields();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

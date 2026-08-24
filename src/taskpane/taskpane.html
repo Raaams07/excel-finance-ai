@@ -57,6 +57,9 @@
   <!-- Ambiguous/missing GST column MENTOR can't confidently identify — blocks the reconciliation proposal below until resolved -->
   <div id="mentor-column-memory-prompt" style="display:none; margin-bottom:10px;"></div>
 
+  <!-- A GSTIN-shaped sheet MENTOR couldn't auto-recognize a role for — invites the user to describe it, then optionally asks AI to match it to a known role. Never blocks anything by itself; only shown alongside sheets that still need it. -->
+  <div id="mentor-gst-role-interpretation-prompt" style="display:none; margin-bottom:10px;"></div>
+
   <!-- Top Issues search — a STABLE element outside mentor-gst-reconciliation-prompt on
        purpose: that container's innerHTML gets fully replaced on every re-render, which
        would destroy an input living inside it and drop keyboard focus on every keystroke.

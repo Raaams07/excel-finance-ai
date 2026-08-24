@@ -86,6 +86,20 @@ const HEADER_RULES = {
   // by any Step 1/2 rule directly, only by the rate-vs-tax-amount sanity
   // check backstop (rate-mismatch-detector.js).
   rate: (h) => containsWord(h, "rate"),
+  // GSTR-2B's own detail-sheet presentation (B2B, B2B-CDNR, ECO, ISD, IMPG,
+  // Debit notes — confirmed against a real portal export): ONE combined
+  // tax figure per row ("Tax Amount" / "Amount of tax"), never split into
+  // IGST/CGST/SGST the way 2A and Books are. Distinct from igst/cgst/sgst
+  // above — those match on the specific tax-head word, this only matches
+  // the head-agnostic phrasing.
+  taxAmount: (h) => containsPhrase(h, "tax amount") || containsPhrase(h, "amount of tax"),
+  // "Get in period" / "Reconcile in period" — a GSTR-2B-vs-Books
+  // reconciliation tool's own timing-tracking columns (confirmed against a
+  // real practitioner export), not a government portal field. Directly
+  // reusable by the existing timing-spillover logic in
+  // gst-period-reconciliation.js once a 2B-vs-Books workflow exists.
+  getInPeriod: (h) => containsPhrase(h, "get in period"),
+  reconcileInPeriod: (h) => containsPhrase(h, "reconcile in period"),
 };
 
 // Most non-blank cells in the column need to look like GSTINs, not all —
@@ -130,6 +144,9 @@ function identifyGstColumns(sheetSignals, values, headerRowIndex) {
     filingPeriod: null,
     reverseCharge: null,
     rate: null,
+    taxAmount: null,
+    getInPeriod: null,
+    reconcileInPeriod: null,
     dateColumns: [],
     // Additive alongside the single-best-guess fields above — every column
     // index that plausibly matches each field, not just the first. Used
@@ -152,6 +169,9 @@ function identifyGstColumns(sheetSignals, values, headerRowIndex) {
       filingPeriod: [],
       reverseCharge: [],
       gstin: [],
+      taxAmount: [],
+      getInPeriod: [],
+      reconcileInPeriod: [],
     },
   };
 
@@ -189,6 +209,9 @@ function identifyGstColumns(sheetSignals, values, headerRowIndex) {
     ["invoiceType", false],
     ["filingPeriod", false],
     ["reverseCharge", false],
+    ["taxAmount", true],
+    ["getInPeriod", false],
+    ["reconcileInPeriod", false],
   ];
 
   for (let c = 0; c < columns.length; c++) {

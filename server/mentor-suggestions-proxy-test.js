@@ -122,6 +122,32 @@ async function run() {
 
     const unknownRoute = await request({ hostname: "localhost", port: PORT, path: "/nope", method: "GET" });
     assert(unknownRoute.statusCode === 404, "unknown route -> 404");
+
+    console.log("\n-- Sheet-role interpretation (mock mode), over real HTTP --\n");
+
+    const rolePayload = JSON.stringify({ sheetName: "Sheet3", description: "this is my quarterly ITC statement from the portal" });
+    const roleResp = await request(
+      { hostname: "localhost", port: PORT, path: "/api/sheet-role-interpretation", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(rolePayload), origin: "https://localhost:3000" } },
+      rolePayload
+    );
+    assert(roleResp.statusCode === 200, "sheet-role-interpretation request returns 200");
+    assert(roleResp.body.mock === true, "response is clearly tagged mock: true");
+    assert(roleResp.body.role === "gstr2b", "an ITC-statement description resolves to gstr2b via the mock rules, over real HTTP");
+
+    const unsupportedPayload = JSON.stringify({ sheetName: "Sheet4", description: "this is my GSTR-1 outward sales register" });
+    const unsupportedResp = await request(
+      { hostname: "localhost", port: PORT, path: "/api/sheet-role-interpretation", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(unsupportedPayload) } },
+      unsupportedPayload
+    );
+    assert(unsupportedResp.statusCode === 200, "an unmatched description still returns 200");
+    assert(unsupportedResp.body.role === "unsupported", "a description matching no known role -> role: 'unsupported', not forced onto one");
+
+    const missingDescription = JSON.stringify({ sheetName: "Sheet3" });
+    const missingDescriptionResp = await request(
+      { hostname: "localhost", port: PORT, path: "/api/sheet-role-interpretation", method: "POST", headers: { "content-type": "application/json", "content-length": Buffer.byteLength(missingDescription) } },
+      missingDescription
+    );
+    assert(missingDescriptionResp.statusCode === 400, "missing `description` -> 400");
   } finally {
     server.close();
   }

@@ -29,13 +29,14 @@
 
 const { identifyGstColumns } = require("./gst-column-identifier.js");
 
-const GST_ROLES = ["gstr2a", "purchase_register"];
+const GST_ROLES = ["gstr2a", "gstr2b", "purchase_register"];
 
 const MIN_SCORE_TO_RECOGNIZE = 5;
 const MIN_MARGIN_TO_RECOGNIZE = 2;
 
 const ROLE_LABELS = {
   gstr2a: "GSTR-2A (auto-drafted supplier data)",
+  gstr2b: "GSTR-2B (ITC statement / 2B-reconciliation export)",
   purchase_register: "Purchase Register (Books)",
   unknown: "Not recognized as GST data",
 };
@@ -62,6 +63,55 @@ const ROLE_RULES = {
       // from) has no way to know or report them.
       weight: -5,
       label: "has internal-bookkeeping-only columns (Voucher Number / Particulars) that a government return would never carry",
+      test: (cols) => cols.voucherNumber !== null || cols.particulars !== null,
+    },
+    {
+      // Negative: a raw GSTR-2A export never carries a combined Tax Amount
+      // column (2A always splits IGST/CGST/SGST) or Get-in/Reconcile-in-
+      // period columns (a 2B-reconciliation tool's own timing tracking,
+      // not a government-portal field at all) — pulls 2A's score down
+      // specifically on 2B-shaped sheets without affecting real 2A files.
+      weight: -4,
+      label: "has 2B-reconciliation-specific columns (combined Tax Amount, or Get-in-period/Reconcile-in-period) that a raw GSTR-2A export never carries",
+      test: (cols) => cols.taxAmount !== null || cols.getInPeriod !== null || cols.reconcileInPeriod !== null,
+    },
+  ],
+  // GSTR-2B: the auto-generated monthly ITC statement (or a reconciliation
+  // tool's own 2B-derived export). Shares most vocabulary with GSTR-2A
+  // (both are supplier-side, government-return-shaped data — Trade/Legal
+  // Name, Place of Supply, Filing Period, never Voucher Number/Particulars)
+  // but is told apart by the two structural signals confirmed against real
+  // files: a raw portal 2B detail sheet (B2B, B2B-CDNR, ECO, ISD, IMPG,
+  // Debit notes) reports ONE combined Tax Amount per row rather than 2A's
+  // split IGST/CGST/SGST; a 2B-reconciliation tool's own export instead
+  // carries Get-in-period/Reconcile-in-period timing columns that no raw
+  // 2A or Books sheet has any reason to carry. Either signal alone is
+  // enough — a sheet doesn't need both.
+  gstr2b: [
+    { weight: 3, label: "has a column matching the legal GSTIN format", test: (cols) => cols.gstin !== null },
+    { weight: 2, label: "has a Taxable Value column", test: (cols) => cols.taxableValue !== null },
+    {
+      weight: 3,
+      label: "has a combined Tax Amount column (GSTR-2B's own single-figure tax presentation, unlike 2A/Books' separate IGST/CGST/SGST columns)",
+      test: (cols) => cols.taxAmount !== null,
+    },
+    {
+      weight: 3,
+      label: "has a Get-in-period or Reconcile-in-period column (GSTR-2B-vs-Books reconciliation-specific timing tracking)",
+      test: (cols) => cols.getInPeriod !== null || cols.reconcileInPeriod !== null,
+    },
+    { weight: 2, label: "has an Invoice Number column", test: (cols) => cols.invoiceNumber !== null },
+    { weight: 2, label: "has a Trade/Legal Name column (supplier-reported identity — only meaningful in a government return)", test: (cols) => cols.tradeLegalName !== null },
+    {
+      weight: 2,
+      label: "has a government-return-only column (Place of Supply / Invoice Type / Filing Period)",
+      test: (cols) => cols.placeOfSupply !== null || cols.invoiceType !== null || cols.filingPeriod !== null,
+    },
+    {
+      // Negative: same reasoning as gstr2a's own rule — internal
+      // bookkeeping references never appear in supplier-sourced data.
+      weight: -5,
+      label: "has internal-bookkeeping-only columns (Voucher Number / Particulars) that a government-sourced 2B file would never carry",
       test: (cols) => cols.voucherNumber !== null || cols.particulars !== null,
     },
   ],
