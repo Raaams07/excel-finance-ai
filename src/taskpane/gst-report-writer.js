@@ -940,7 +940,13 @@ function rcmRow(source, f, amounts) {
   ];
 }
 
-async function writeRcmSheet(context, rcmBySource, materialityThreshold) {
+// sheetName: defaults to the 2A workflow's sheet name — the gstr2b_vs_books
+// workflow (gst-report-writer-2b.js) passes "GST2B - RCM" instead. Nothing
+// else in this function reads/assumes "2A" at all (rcmBySource is already
+// generic, sheet-name-keyed — see rcm-detector.js's own reuse story), so a
+// sheet-name parameter is the only change needed to reuse this for 2B.
+async function writeRcmSheet(context, rcmBySource, materialityThreshold, sheetName) {
+  sheetName = sheetName || "GST - RCM";
   const headers = ["Source Sheet", "Row", "GSTIN", "Invoice/Voucher Number", "Taxable Value", "IGST", "CGST", "SGST", "Category", "Notification", "Basis", "Needs Manual Confirmation?"];
   const rupeeColumns = [4, 5, 6, 7]; // Taxable Value, IGST, CGST, SGST — NOT Row (1, a row reference)
   const explanation = [
@@ -972,8 +978,8 @@ async function writeRcmSheet(context, rcmBySource, materialityThreshold) {
   if (!anyApplicable) {
     explanation.push("Not applicable to this workbook: neither sheet has an RCM flag column or a genuine expense-description field to check against.");
   }
-  const result = await writeReportSheet(context, "GST - RCM", explanation, headers, rows, [0, 1], rupeeColumns); // key: Source Sheet + Row
-  return attachTopIssueCandidates(result, "GST - RCM", itemMeta);
+  const result = await writeReportSheet(context, sheetName, explanation, headers, rows, [0, 1], rupeeColumns); // key: Source Sheet + Row
+  return attachTopIssueCandidates(result, sheetName, itemMeta);
 }
 
 /* ============================================================
@@ -984,7 +990,11 @@ function ineligibleItcRow(source, f, amounts) {
   return [source.sheetName, toAbsoluteExcelRow(source.headerRowIndex, f.rowIndex), f.gstin, f.invoiceNumber, amounts.taxableValue, amounts.igst, amounts.cgst, amounts.sgst, f.matchedCategory.label, f.matchedCategory.section, f.matchedKeyword];
 }
 
-async function writeIneligibleItcSheet(context, itcBySource, materialityThreshold) {
+// sheetName: defaults to the 2A workflow's sheet name — see writeRcmSheet's
+// own comment for why a sheet-name parameter is the only change needed
+// here (itcBySource is already generic, sheet-name-keyed).
+async function writeIneligibleItcSheet(context, itcBySource, materialityThreshold, sheetName) {
+  sheetName = sheetName || "GST - Ineligible ITC";
   const headers = ["Source Sheet", "Row", "GSTIN", "Invoice/Voucher Number", "Taxable Value", "IGST", "CGST", "SGST", "Category", "Section", "Matched Keyword"];
   const rupeeColumns = [4, 5, 6, 7]; // Taxable Value, IGST, CGST, SGST — NOT Row (1, a row reference)
   const explanation = [
@@ -1018,8 +1028,8 @@ async function writeIneligibleItcSheet(context, itcBySource, materialityThreshol
   if (notApplicableReasons.length > 0) {
     explanation.push("Not applicable on: " + notApplicableReasons.join("; ") + ".");
   }
-  const result = await writeReportSheet(context, "GST - Ineligible ITC", explanation, headers, rows, [0, 1], rupeeColumns); // key: Source Sheet + Row
-  return attachTopIssueCandidates(result, "GST - Ineligible ITC", itemMeta);
+  const result = await writeReportSheet(context, sheetName, explanation, headers, rows, [0, 1], rupeeColumns); // key: Source Sheet + Row
+  return attachTopIssueCandidates(result, sheetName, itemMeta);
 }
 
 /* ============================================================
@@ -1082,7 +1092,11 @@ function buildDuplicateSectionRows(dupBySource, isConfirmed) {
   return { rows, itemMeta, anyApplicable, notApplicableReasons };
 }
 
-async function writeDuplicateInvoicesSheet(context, dupBySource) {
+// sheetName: defaults to the 2A workflow's sheet name — see writeRcmSheet's
+// own comment for why a sheet-name parameter is the only change needed
+// here (dupBySource is already generic, sheet-name-keyed).
+async function writeDuplicateInvoicesSheet(context, dupBySource, sheetName) {
+  sheetName = sheetName || "GST - Duplicate Invoices";
   const confirmedExplanation = [
     "Confirmed duplicates: rows across both recognized sheets sharing the same GSTIN AND the same invoice/voucher number (within 45 days, with matching taxable value/tax rate) — the strongest evidence this check has; see duplicate-invoice-detector.js for the full rule.",
     "Each numbered cluster groups every row believed to be the same duplicated invoice.",
@@ -1094,8 +1108,8 @@ async function writeDuplicateInvoicesSheet(context, dupBySource) {
   if (!confirmed.anyApplicable) {
     confirmedExplanation.push("Not applicable to this workbook: " + (confirmed.notApplicableReasons.join("; ") || "no GSTIN/date columns identified on either sheet") + ".");
   }
-  const mainResult = await writeReportSheet(context, "GST - Duplicate Invoices", confirmedExplanation, DUPLICATE_HEADERS, confirmed.rows, [0, 3], DUPLICATE_RUPEE_COLUMNS); // key: Source Sheet + Row (NOT Cluster # — cluster numbering isn't stable across runs)
-  const mainSection = attachTopIssueCandidates(mainResult, "GST - Duplicate Invoices", confirmed.itemMeta);
+  const mainResult = await writeReportSheet(context, sheetName, confirmedExplanation, DUPLICATE_HEADERS, confirmed.rows, [0, 3], DUPLICATE_RUPEE_COLUMNS); // key: Source Sheet + Row (NOT Cluster # — cluster numbering isn't stable across runs)
+  const mainSection = attachTopIssueCandidates(mainResult, sheetName, confirmed.itemMeta);
 
   // Real incident this section exists for: a same_amount-only pair (two
   // DIFFERENT NSDL e-Governance invoice numbers, coincidentally the same
@@ -1114,8 +1128,8 @@ async function writeDuplicateInvoicesSheet(context, dupBySource) {
   } else if (possible.rows.length === 0) {
     possibleExplanation.push("None found on this workbook.");
   }
-  const possibleResult = await appendReportSectionWithReview(context, "GST - Duplicate Invoices", POSSIBLE_DUPLICATE_MARKER, possibleExplanation, DUPLICATE_HEADERS, possible.rows, [0, 3], DUPLICATE_RUPEE_COLUMNS);
-  const possibleSection = attachTopIssueCandidates(possibleResult, "GST - Duplicate Invoices", possible.itemMeta);
+  const possibleResult = await appendReportSectionWithReview(context, sheetName, POSSIBLE_DUPLICATE_MARKER, possibleExplanation, DUPLICATE_HEADERS, possible.rows, [0, 3], DUPLICATE_RUPEE_COLUMNS);
+  const possibleSection = attachTopIssueCandidates(possibleResult, sheetName, possible.itemMeta);
 
   return {
     sheet: mainSection.sheet,
@@ -1137,7 +1151,11 @@ function rateMismatchRow(source, f) {
   return [source.sheetName, toAbsoluteExcelRow(source.headerRowIndex, f.rowIndex), f.gstin || "", f.invoiceNumber || "", f.taxableValue, f.ratePercent, f.expectedTotalTax, f.actualTotalTax, f.difference];
 }
 
-async function writeRateMismatchSheet(context, rateMismatchBySource) {
+// sheetName: defaults to the 2A workflow's sheet name — see writeRcmSheet's
+// own comment for why a sheet-name parameter is the only change needed
+// here (rateMismatchBySource is already generic, sheet-name-keyed).
+async function writeRateMismatchSheet(context, rateMismatchBySource, sheetName) {
+  sheetName = sheetName || "GST - Rate Mismatch";
   const headers = ["Source Sheet", "Row", "GSTIN", "Invoice/Voucher Number", "Taxable Value", "Rate (%)", "Expected Tax", "Actual Tax", "Difference"];
   const rupeeColumns = [4, 6, 7, 8]; // Taxable Value, Expected Tax, Actual Tax, Difference — NOT Row (1) or Rate (5, a percentage, not rupees)
   const explanation = [
@@ -1168,8 +1186,8 @@ async function writeRateMismatchSheet(context, rateMismatchBySource) {
   if (!anyApplicable) {
     explanation.push("Not applicable to this workbook: neither sheet has a resolved Rate column to check against.");
   }
-  const result = await writeReportSheet(context, "GST - Rate Mismatch", explanation, headers, rows, [0, 1], rupeeColumns); // key: Source Sheet + Row
-  return attachTopIssueCandidates(result, "GST - Rate Mismatch", itemMeta);
+  const result = await writeReportSheet(context, sheetName, explanation, headers, rows, [0, 1], rupeeColumns); // key: Source Sheet + Row
+  return attachTopIssueCandidates(result, sheetName, itemMeta);
 }
 
 /* ============================================================
@@ -2197,6 +2215,23 @@ async function appendReportSectionWithReview(context, sheetName, marker, explana
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     writeGstReconciliationReport,
+    // Exported so the gstr2b_vs_books report writer (gst-report-writer-
+    // 2b.js) can call these four DIRECTLY rather than duplicating them —
+    // each is already fully generic (sheet-name-keyed `...BySource` input,
+    // no 2A-specific naming anywhere in the logic) and now takes an
+    // optional trailing sheetName parameter for exactly this reuse. See
+    // each function's own comment.
+    writeRcmSheet,
+    writeIneligibleItcSheet,
+    writeDuplicateInvoicesSheet,
+    writeRateMismatchSheet,
+    // Same reuse story — generic low-level helpers gst-report-writer-2b.js
+    // needs directly rather than re-deriving.
+    getRowAmounts,
+    attachTopIssueCandidates,
+    getOrCreateCleanSheet,
+    applyRupeeNumberFormat,
+    MATERIALITY_PERCENT,
     // Exported so other workflows (the GSTR-1/3B/Books period-
     // reconciliation report writer) can reuse the same generic sheet-
     // writing engine — review-note preservation, Reviewer Status/Note
