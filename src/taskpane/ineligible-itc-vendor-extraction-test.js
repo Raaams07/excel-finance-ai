@@ -109,7 +109,7 @@ function runRealFileCheck() {
   }
 
   const roleResults = recognizeGstSheets(sheets);
-  const workflow = identifyGstWorkflow(roleResults);
+  const workflow = identifyGstWorkflow(roleResults).find((w) => w.workflowId === "gstr2a_vs_books");
   const gstr2aSheet = workflow.sheets.gstr2a;
   const booksSheet = workflow.sheets.purchaseRegister;
 

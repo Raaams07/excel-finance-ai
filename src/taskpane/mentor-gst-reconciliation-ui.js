@@ -192,8 +192,15 @@ async function mentorScanForGstReconciliation() {
         console.log("MENTOR GST reconciliation: '" + name + "' -> role: " + r.role + " (confidence: " + r.confidence + (r.overridden ? ", user-confirmed" : "") + ")");
       }
 
-      const workflow = identifyGstWorkflow(roleResults);
-      if (!workflow || workflow.workflowId !== "gstr2a_vs_books") {
+      // identifyGstWorkflow() returns every complete workflow it finds
+      // (a workbook can have 2A, 2B, and Books all recognized together) --
+      // this UI only knows how to run gstr2a_vs_books so far. Any other
+      // recognized workflow (e.g. gstr2b_vs_books) is silently a no-op
+      // here for now, same as if it hadn't been recognized at all -- not
+      // Phase 1's job to wire up.
+      const workflows = identifyGstWorkflow(roleResults);
+      const workflow = workflows.find((w) => w.workflowId === "gstr2a_vs_books");
+      if (!workflow) {
         const unresolvedGstinSheets = identifyUnresolvedGstinSheets(roleResults);
         if (unresolvedGstinSheets.length > 0) {
           console.log("MENTOR GST reconciliation: no complete workflow recognized — inviting the user to describe " + unresolvedGstinSheets.length + " unrecognized GSTIN-shaped sheet(s): " + unresolvedGstinSheets.join(", "));

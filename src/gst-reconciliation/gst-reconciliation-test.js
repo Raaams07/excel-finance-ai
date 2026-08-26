@@ -59,6 +59,18 @@ function buildBooksValues() {
   ];
 }
 
+// GSTR-2B reconciliation-tool-export shape (Get-in-period/Reconcile-in-
+// period, split tax) — see gst-role-recognizer-test.js for why this shape,
+// not the raw government B2B combined-Tax-Amount shape, is what recognizes
+// as 'gstr2b' with the vocabulary these fixtures exercise.
+function buildGstr2bReconciliationToolValues() {
+  return [
+    ["Supplier Name", "GSTIN", "Get in period", "Reconcile in period", "Invoice No", "Taxable Value", "IGST", "CGST", "SGST"],
+    ["Vendor Alpha Pvt Ltd", GSTIN_ALPHA, "Apr-26", "May-26", "INV-001", 10000, 0, 900, 900],
+    ["Vendor Beta Enterprises", GSTIN_BETA, "Apr-26", "May-26", "INV-002", 20000, 3600, 0, 0],
+  ];
+}
+
 // A plain, non-GST table — reused to confirm the recognizer says "unknown"
 // rather than force-fitting an unrelated sheet into one of the two roles.
 function buildUnrelatedValues() {
@@ -113,14 +125,32 @@ function runWorkflowIdentificationTests() {
   const gstr2aResult = recognizeGstRole(gstr2aSignals, buildGstr2aValues(), gstr2aSignals.headerRowIndex);
 
   const onlyOneSheet = identifyGstWorkflow({ "2A": gstr2aResult });
-  assert(onlyOneSheet === null, "workflow is NOT identified when only one required role is present");
+  assert(Array.isArray(onlyOneSheet) && onlyOneSheet.length === 0, "an empty array (not null) when only one required role is present");
 
   const booksSignals = extractSheetSignals("Books", buildBooksValues());
   const booksResult = recognizeGstRole(booksSignals, buildBooksValues(), booksSignals.headerRowIndex);
 
   const bothSheets = identifyGstWorkflow({ "2A": gstr2aResult, Books: booksResult });
-  assert(bothSheets !== null && bothSheets.workflowId === "gstr2a_vs_books", "workflow IS identified once both roles are present, regardless of sheet names");
-  assert(bothSheets.sheets.gstr2a.sheetName === "2A" && bothSheets.sheets.purchaseRegister.sheetName === "Books", "workflow correctly maps each role to the right sheet name");
+  assert(bothSheets.length === 1 && bothSheets[0].workflowId === "gstr2a_vs_books", "workflow IS identified once both roles are present, regardless of sheet names");
+  assert(bothSheets[0].sheets.gstr2a.sheetName === "2A" && bothSheets[0].sheets.purchaseRegister.sheetName === "Books", "workflow correctly maps each role to the right sheet name");
+
+  // Regression for the array-return contract: a workbook can satisfy MORE
+  // THAN ONE workflow at once (2A, 2B, and Books all recognized together)
+  // -- both must come back, not just the first one registered.
+  const gstr2bValues = buildGstr2bReconciliationToolValues();
+  const gstr2bSignals = extractSheetSignals("2B", gstr2bValues);
+  const gstr2bResult = recognizeGstRole(gstr2bSignals, gstr2bValues, gstr2bSignals.headerRowIndex);
+  assert(gstr2bResult.role === "gstr2b", "sanity check: the 2B fixture actually recognizes as gstr2b before using it below");
+
+  const allThreeSheets = identifyGstWorkflow({ "2A": gstr2aResult, "2B": gstr2bResult, Books: booksResult });
+  assert(allThreeSheets.length === 2, "BOTH gstr2a_vs_books and gstr2b_vs_books come back when 2A, 2B, and Books are all recognized together");
+  assert(
+    allThreeSheets.some((w) => w.workflowId === "gstr2a_vs_books") && allThreeSheets.some((w) => w.workflowId === "gstr2b_vs_books"),
+    "both workflow IDs are present, neither one starves the other"
+  );
+
+  const only2bAndBooks = identifyGstWorkflow({ "2B": gstr2bResult, Books: booksResult });
+  assert(only2bAndBooks.length === 1 && only2bAndBooks[0].workflowId === "gstr2b_vs_books", "gstr2b_vs_books is identified on its own too, independent of whether a 2A sheet exists");
 
   console.log("");
 }
@@ -180,10 +210,46 @@ function runReconciliationTests() {
   console.log("");
 }
 
+function runMultiWorkflowTests() {
+  console.log("-- runGstReconciliation: a recognized-but-not-yet-implemented workflow never crashes the whole call --\n");
+
+  // 2B + Books only, no 2A at all: gstr2b_vs_books is IDENTIFIED (Phase 1)
+  // but has no reconciler yet (Phase 2+) -- must be reported, not thrown.
+  const gstr2bOnlySheets = [
+    { name: "2B", values: buildGstr2bReconciliationToolValues() },
+    { name: "Books", values: buildBooksValues() },
+  ];
+  const gstr2bOnlyResult = runGstReconciliation(gstr2bOnlySheets);
+  assert(gstr2bOnlyResult.status === "no_supported_workflow_reconciled", "2B-only workbook doesn't throw -- reported as a distinct, non-crashing status");
+  assert(
+    gstr2bOnlyResult.otherRecognizedWorkflows.length === 1 && gstr2bOnlyResult.otherRecognizedWorkflows[0].workflowId === "gstr2b_vs_books" && gstr2bOnlyResult.otherRecognizedWorkflows[0].status === "not_yet_supported",
+    "gstr2b_vs_books is surfaced by name as recognized-but-not-yet-supported"
+  );
+
+  // 2A + 2B + Books all together: 2A must still fully reconcile exactly as
+  // it always has, AND the 2B recognition must be visible alongside it --
+  // neither one silently starves the other.
+  const allThreeSheets = [
+    { name: "2A", values: buildGstr2aValues() },
+    { name: "2B", values: buildGstr2bReconciliationToolValues() },
+    { name: "Books", values: buildBooksValues() },
+  ];
+  const allThreeResult = runGstReconciliation(allThreeSheets);
+  assert(allThreeResult.status === "reconciled" && allThreeResult.workflowId === "gstr2a_vs_books", "with all three sheets present, gstr2a_vs_books still reconciles exactly as if 2B weren't there");
+  assert(allThreeResult.summary.counts.matched === 1, "the 2A reconciliation's actual numbers are unaffected by 2B also being recognized");
+  assert(
+    allThreeResult.otherRecognizedWorkflows.length === 1 && allThreeResult.otherRecognizedWorkflows[0].workflowId === "gstr2b_vs_books",
+    "gstr2b_vs_books is ALSO surfaced alongside the full gstr2a_vs_books result, not dropped"
+  );
+
+  console.log("");
+}
+
 function run() {
   runRoleRecognitionTests();
   runWorkflowIdentificationTests();
   runReconciliationTests();
+  runMultiWorkflowTests();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

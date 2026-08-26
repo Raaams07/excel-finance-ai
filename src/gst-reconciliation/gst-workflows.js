@@ -26,6 +26,17 @@ const GST_WORKFLOWS = {
     // buyer's own purchase register.
     roles: { gstr2a: "gstr2a", purchaseRegister: "purchase_register" },
   },
+  gstr2b_vs_books: {
+    label: "GSTR-2B vs Books (ITC reconciliation)",
+    // GSTR-2B is the auto-generated STATIC ITC statement — unlike 2A (a
+    // live tracking view), 2B is what actually gates which credit can
+    // currently be claimed (CGST Act Section 16(2)(aa) / Rule 36(4)). Same
+    // shape of comparison as gstr2a_vs_books (does the buyer's own
+    // purchase register agree with the government-sourced figures), but a
+    // genuinely separate workflow — a workbook can have either, both, or
+    // neither present, entirely independent of whether a 2A sheet exists.
+    roles: { gstr2b: "gstr2b", purchaseRegister: "purchase_register" },
+  },
   // Future extension point — NOT implemented yet:
   // gstr1_vs_gstr3b: {
   //   label: "GSTR-1 vs GSTR-3B (outward supply reconciliation)",
@@ -34,9 +45,13 @@ const GST_WORKFLOWS = {
 };
 
 // roleResultsBySheet: { sheetName: recognizeGstRole() result, ... }
-// Returns the first fully-satisfied workflow — i.e. every role it requires
-// is played by exactly one recognized sheet — or null if none is complete
-// yet (e.g. only one of the two required sheets is present so far).
+// Returns an ARRAY of every fully-satisfied workflow — i.e. every role it
+// requires is played by exactly one recognized sheet — in GST_WORKFLOWS
+// registration order. Empty array if none is complete yet (e.g. only one
+// of a workflow's required sheets is present so far). A workbook can
+// satisfy more than one workflow at once (e.g. 2A, 2B, and Books all
+// recognized together) — every caller MUST handle zero, one, or several
+// results, never assume at most one.
 function identifyGstWorkflow(roleResultsBySheet) {
   const sheetNamesByRole = {};
   for (const [sheetName, result] of Object.entries(roleResultsBySheet)) {
@@ -50,6 +65,7 @@ function identifyGstWorkflow(roleResultsBySheet) {
     }
   }
 
+  const completedWorkflows = [];
   for (const [workflowId, workflow] of Object.entries(GST_WORKFLOWS)) {
     const requiredRoles = Object.values(workflow.roles);
     const allPresent = requiredRoles.every((role) => sheetNamesByRole[role]);
@@ -59,10 +75,10 @@ function identifyGstWorkflow(roleResultsBySheet) {
     for (const [key, role] of Object.entries(workflow.roles)) {
       sheets[key] = { sheetName: sheetNamesByRole[role].sheetName, result: sheetNamesByRole[role].result };
     }
-    return { workflowId, label: workflow.label, sheets };
+    completedWorkflows.push({ workflowId, label: workflow.label, sheets });
   }
 
-  return null;
+  return completedWorkflows;
 }
 
 if (typeof module !== "undefined" && module.exports) {
