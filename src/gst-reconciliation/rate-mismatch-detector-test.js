@@ -91,6 +91,28 @@ function runNilRatedRowNotFlagged() {
   console.log("");
 }
 
+function runCombinedTaxModeGstr2b() {
+  console.log("-- Combined-tax mode (GSTR-2B raw-export shape): taxAmount used when no split tax is resolved --\n");
+
+  const combinedColumns = { gstin: 0, invoiceNumber: 1, taxableValue: 2, rate: 3, igst: null, cgst: null, sgst: null, taxAmount: 4 };
+  const values = [["GSTIN", "Inv No", "Taxable Value", "Rate", "Tax Amount"], ["29AAAPL2356Q1Z8", "INV-1", 10000, 18, 1800]];
+  const result = detectRateMismatch(values, 0, combinedColumns);
+  assert(result.applicable === true, "no split tax, but a resolved combined Tax Amount column -> still applicable");
+  assert(result.flagged.length === 0, "10000 x 18% = 1800, Tax Amount 1800 -> matches, not flagged");
+
+  const mismatchValues = [["GSTIN", "Inv No", "Taxable Value", "Rate", "Tax Amount"], ["29AAAPL2356Q1Z8", "INV-1", 10000, 18, 900]]; // expected 1800, actual 900
+  const mismatchResult = detectRateMismatch(mismatchValues, 0, combinedColumns);
+  assert(mismatchResult.flagged.length === 1 && mismatchResult.flagged[0].actualTotalTax === 900, "a genuine mismatch is still caught against the combined figure, same tolerance rules as split mode");
+
+  console.log("\n-- Combined-tax mode: a legacy columns object that simply omits taxAmount entirely still behaves exactly as before --\n");
+
+  const legacyColumns = columnsWith({ igst: null, cgst: null, sgst: null }); // no taxAmount key at all, same shape every pre-existing caller uses
+  const legacyResult = detectRateMismatch([["GSTIN", "Inv No", "Taxable Value", "Rate", "CGST", "SGST"], ["29AAAPL2356Q1Z8", "INV-1", 10000, 18, 0, 0]], 0, legacyColumns);
+  assert(legacyResult.applicable === false, "no split tax AND no taxAmount key at all -> still correctly not applicable, not silently 0-vs-0 'matched'");
+
+  console.log("");
+}
+
 function run() {
   runCorrectRowNotFlagged();
   runWrongColumnPickStillCaught();
@@ -98,6 +120,7 @@ function run() {
   runUnresolvedRateSkipsSilently();
   runToleranceBoundary();
   runNilRatedRowNotFlagged();
+  runCombinedTaxModeGstr2b();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

@@ -46,15 +46,25 @@ function normalizeRatePercent(raw) {
 
 // values/headerRowIndex: the sheet's raw data + header position. columns:
 // identifyGstColumns() result (post-resolution) — needs rate, taxableValue,
-// and at least one of igst/cgst/sgst resolved; otherwise there's nothing
-// to check and the sheet is silently skipped (not an error — rate is
-// optional, unlike the fields column-ambiguity-rules.js treats as
+// and at least one of igst/cgst/sgst/taxAmount resolved; otherwise there's
+// nothing to check and the sheet is silently skipped (not an error — rate
+// is optional, unlike the fields column-ambiguity-rules.js treats as
 // required).
+//
+// taxAmount (a combined, undifferentiated tax figure — see gst-column-
+// identifier.js and gstr2b-vs-books-reconciler.js's own docstring for the
+// real shape this covers, the raw GSTR-2B portal export) is checked with
+// loose == null, not strict === null, so a columns object that simply
+// omits the key entirely (every pre-existing caller of this function,
+// written before taxAmount existed as a field at all) is treated exactly
+// like "not identified" — same reasoning duplicate-invoice-detector.js's
+// own computeTotalTax() documents for the identical footgun.
 function detectRateMismatch(values, headerRowIndex, columns) {
-  if (columns.rate === null || columns.taxableValue === null || (columns.igst === null && columns.cgst === null && columns.sgst === null)) {
+  if (columns.rate === null || columns.taxableValue === null || (columns.igst === null && columns.cgst === null && columns.sgst === null && columns.taxAmount == null)) {
     return { applicable: false, reason: "sheet has no resolved Rate column, Taxable Value column, or any tax column to check against", flagged: [] };
   }
 
+  const hasSplitTax = columns.igst !== null || columns.cgst !== null || columns.sgst !== null;
   const dataRows = headerRowIndex === -1 ? values : values.slice(headerRowIndex + 1);
   const flagged = [];
 
@@ -64,7 +74,7 @@ function detectRateMismatch(values, headerRowIndex, columns) {
     const igst = columns.igst !== null ? toNumber(row[columns.igst]) : 0;
     const cgst = columns.cgst !== null ? toNumber(row[columns.cgst]) : 0;
     const sgst = columns.sgst !== null ? toNumber(row[columns.sgst]) : 0;
-    const actualTotalTax = igst + cgst + sgst;
+    const actualTotalTax = hasSplitTax ? igst + cgst + sgst : columns.taxAmount != null ? toNumber(row[columns.taxAmount]) : 0;
 
     if (taxableValue === 0 && ratePercent === 0 && actualTotalTax === 0) return; // blank/nil row, nothing to check
 
