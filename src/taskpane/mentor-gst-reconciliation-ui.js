@@ -43,6 +43,7 @@ const { MENTOR_OWNED_SHEET_NAMES } = require("./mentor-sheet-memory-ui.js");
 const { mentorResolveGstColumns, mentorShowColumnMemoryQueue, mentorHideColumnMemoryQueue, COLUMN_MEMORY_SHEET_NAME } = require("./mentor-column-memory-ui.js");
 const { applyGstRoleOverrides, identifyUnresolvedGstinSheets, mentorShowGstRoleInterpretationPrompt, mentorHideGstRoleInterpretationPrompt } = require("./mentor-gst-role-interpretation-ui.js");
 const { mentorExplainGstSummaryRow } = require("./mentor-gst-summary-explain.js");
+const { mentorGst2bInit, mentorHandleGstr2bWorkflow, GST2B_REPORT_SHEET_NAMES } = require("./mentor-gst2b-reconciliation-ui.js");
 
 // Local proxy server (server/mentor-suggestions-proxy.js) — holds the
 // Anthropic API key server-side so it's never embedded in this bundled
@@ -59,6 +60,7 @@ const MENTOR_SUGGESTIONS_PROXY_URL = "http://localhost:3001/api/ineligible-itc-v
 // and taskpane.js's own onSheetChanged exclusion checks skip these sheets
 // too, without editing either of those files.
 GST_REPORT_SHEET_NAMES.forEach((name) => MENTOR_OWNED_SHEET_NAMES.add(name));
+GST2B_REPORT_SHEET_NAMES.forEach((name) => MENTOR_OWNED_SHEET_NAMES.add(name));
 MENTOR_OWNED_SHEET_NAMES.add(COLUMN_MEMORY_SHEET_NAME);
 
 // Placeholder client identifier, scoped to this workbook file — same
@@ -137,6 +139,7 @@ function mentorGstDebounce(fn, ms) {
 async function mentorGstReconciliationInit(logAction, appendAuditLogRow) {
   mentorGstLogAction = logAction;
   mentorGstAppendAuditLogRow = appendAuditLogRow;
+  mentorGst2bInit(logAction, appendAuditLogRow);
 
   try {
     await Excel.run(async (context) => {
@@ -163,15 +166,6 @@ async function mentorScanForGstReconciliation() {
       sheets.load("items/name");
       await context.sync();
 
-      // Whether output sheets already exist only changes the PROPOSAL'S
-      // WORDING (Generate vs Regenerate) below — it no longer skips the
-      // scan outright. Skipping unconditionally meant a workbook that
-      // already had generated sheets could never pick up a later fix to
-      // this pipeline (freeze panes, formatting, a corrected column) short
-      // of the user manually deleting 'GST - Summary' first, which is a
-      // confusing dead end, not a feature.
-      const alreadyGenerated = sheets.items.some((s) => s.name === "GST - Summary");
-
       const rawSheets = [];
       for (const s of sheets.items) {
         if (MENTOR_OWNED_SHEET_NAMES.has(s.name)) continue;
@@ -192,15 +186,16 @@ async function mentorScanForGstReconciliation() {
         console.log("MENTOR GST reconciliation: '" + name + "' -> role: " + r.role + " (confidence: " + r.confidence + (r.overridden ? ", user-confirmed" : "") + ")");
       }
 
-      // identifyGstWorkflow() returns every complete workflow it finds
-      // (a workbook can have 2A, 2B, and Books all recognized together) --
-      // this UI only knows how to run gstr2a_vs_books so far. Any other
-      // recognized workflow (e.g. gstr2b_vs_books) is silently a no-op
-      // here for now, same as if it hadn't been recognized at all -- not
-      // Phase 1's job to wire up.
+      // identifyGstWorkflow() returns every complete workflow it finds — a
+      // workbook can have 2A, 2B, and Books all recognized together, and
+      // per explicit decision both run, independently, in the same scan
+      // (see mentorHandleGstr2aWorkflow / mentor-gst2b-reconciliation-ui.js's
+      // mentorHandleGstr2bWorkflow) — neither one starves the other.
       const workflows = identifyGstWorkflow(roleResults);
-      const workflow = workflows.find((w) => w.workflowId === "gstr2a_vs_books");
-      if (!workflow) {
+      const gstr2aWorkflow = workflows.find((w) => w.workflowId === "gstr2a_vs_books");
+      const gstr2bWorkflow = workflows.find((w) => w.workflowId === "gstr2b_vs_books");
+
+      if (!gstr2aWorkflow && !gstr2bWorkflow) {
         const unresolvedGstinSheets = identifyUnresolvedGstinSheets(roleResults);
         if (unresolvedGstinSheets.length > 0) {
           console.log("MENTOR GST reconciliation: no complete workflow recognized — inviting the user to describe " + unresolvedGstinSheets.length + " unrecognized GSTIN-shaped sheet(s): " + unresolvedGstinSheets.join(", "));
@@ -211,101 +206,119 @@ async function mentorScanForGstReconciliation() {
         }
         return;
       }
-      mentorHideGstRoleInterpretationPrompt(); // a workflow is now complete — any leftover role-interpretation prompt is stale
+      mentorHideGstRoleInterpretationPrompt(); // at least one workflow is now complete — any leftover role-interpretation prompt is stale
 
-      const gstr2aSheet = workflow.sheets.gstr2a;
-      const booksSheet = workflow.sheets.purchaseRegister;
-      const key = mentorGstWorkbookKey(gstr2aSheet.sheetName, booksSheet.sheetName);
-      if (mentorGstHandledThisSession.has(key)) {
-        console.log("MENTOR GST reconciliation: '" + key + "' already accepted/dismissed this session — skipping");
-        return;
-      }
-
-      // Has the underlying 2A/Books data actually changed since MENTOR
-      // last generated these sheets? If the output sheets still exist AND
-      // the data hasn't moved, stay completely silent — no proposal card,
-      // no re-scan noise, no Audit Log entry. This is what makes a plain
-      // Excel close/reopen with zero edits a no-op instead of re-running
-      // the whole pipeline and re-prompting every single session.
-      const hashSettingKey = mentorGstDataHashSettingKey(gstr2aSheet.sheetName, booksSheet.sheetName);
-      const currentDataHash = computeGstSourceDataHash(gstr2aSheet.result.values, booksSheet.result.values);
-      const hashSetting = context.workbook.settings.getItemOrNullObject(hashSettingKey);
-      hashSetting.load("value");
-      await context.sync();
-      const storedDataHash = hashSetting.isNullObject ? null : hashSetting.value;
-
-      if (alreadyGenerated && storedDataHash === currentDataHash) {
-        // Silent for the REGENERATE PROMPT specifically — nothing needs
-        // regenerating. The persistent Top Issues/summary card is a
-        // SEPARATE concern from that prompt and should still show
-        // whenever generated sheets exist, read directly off those
-        // sheets (no re-run, no write, no Audit Log entry) rather than
-        // tied to the accept flow the way it used to be — that coupling
-        // was the actual bug: the "stay silent" fix suppressed the
-        // summary along with the prompt, since both used to only ever
-        // get populated as a side effect of clicking Generate/Regenerate.
-        console.log("MENTOR GST reconciliation: '" + key + "' — source data unchanged since the last generation; regenerate prompt stays silent, summary still shown");
-        const quietProposal = mentorComputeGstReconciliation(gstr2aSheet, booksSheet);
-        await mentorShowPersistentGstSummary(context, quietProposal, null);
-        return;
-      }
-
-      console.log(
-        "MENTOR GST reconciliation: workflow recognized — 2A='" + gstr2aSheet.sheetName + "', Books='" + booksSheet.sheetName + "'. " +
-        (storedDataHash === null ? "No prior generation recorded." : storedDataHash === currentDataHash ? "Data unchanged, but output sheets are missing." : "Source data has changed since the last generation.") +
-        " Resolving columns..."
-      );
-
-      // Every field a current or future rule depends on gets resolved here
-      // — from column memory where possible, otherwise queued as a
-      // blocking prompt. No Generate/Regenerate proposal is computed (let
-      // alone shown) until every ambiguous/missing-required field on BOTH
-      // sheets is resolved — this is what stops a repeat of the Tally CGST
-      // bug from ever reaching a proposal silently.
-      const clientId = mentorGetColumnMemoryClientId(context.workbook.name);
-      const resolution = await mentorResolveGstColumns({ clientId, gstr2aSheet, booksSheet, roleResults });
-
-      if (resolution.blocked) {
-        mentorHideGstProposalCard();
-        mentorPendingGstProposal = null;
-        console.log(
-          "MENTOR GST reconciliation: '" + key + "' blocked — " + resolution.pendingPrompts.length +
-          " column(s) need confirmation before reconciliation can run: " +
-          resolution.pendingPrompts.map((p) => p.sheetName + "::" + p.fieldName).join(", ")
-        );
-        mentorShowColumnMemoryQueue(resolution.pendingPrompts, mentorScanForGstReconciliation, mentorGstAppendAuditLogRow, mentorGstLogAction);
-        return;
-      }
-      mentorHideColumnMemoryQueue(); // a previously-blocked pair is now fully resolved — clear that UI if it was showing
-
-      // gstr2aSheet/booksSheet's .result.columns are shallow-merged with
-      // the newly resolved fields before being handed to
-      // mentorComputeGstReconciliation() — every downstream detector and
-      // gst-report-writer.js keeps reading a plain columns object,
-      // identical shape to what identifyGstColumns() has always returned.
-      const resolvedGstr2aSheet = { ...gstr2aSheet, result: { ...gstr2aSheet.result, columns: { ...gstr2aSheet.result.columns, ...resolution.resolvedColumns.gstr2a } } };
-      const resolvedBooksSheet = { ...booksSheet, result: { ...booksSheet.result, columns: { ...booksSheet.result.columns, ...resolution.resolvedColumns.books } } };
-
-      console.log("MENTOR GST reconciliation: '" + key + "' — columns resolved, computing...");
-      const proposal = mentorComputeGstReconciliation(resolvedGstr2aSheet, resolvedBooksSheet);
-      proposal.alreadyGenerated = alreadyGenerated;
-      proposal.dataHashSettingKey = hashSettingKey;
-      proposal.currentDataHash = currentDataHash;
-      mentorPendingGstProposal = proposal;
-
-      if (alreadyGenerated) {
-        // Data has changed but sheets already exist — show the persistent
-        // summary (from the LAST generation, clearly labeled as such) WITH
-        // the regenerate banner on top, rather than replacing the summary
-        // with a bare prompt.
-        await mentorShowPersistentGstSummary(context, proposal, proposal);
-      } else {
-        // Never generated at all — nothing to read back yet.
-        mentorShowGstProposalCard(proposal);
-      }
+      if (gstr2aWorkflow) await mentorHandleGstr2aWorkflow(context, gstr2aWorkflow, sheets, roleResults);
+      if (gstr2bWorkflow) await mentorHandleGstr2bWorkflow(context, gstr2bWorkflow, sheets);
     });
   } catch (error) {
     console.error("MENTOR GST reconciliation scan error:", error);
+  }
+}
+
+// sheets: the already-loaded { items: [{name}, ...] } collection from the
+// caller's own scan above — reused rather than reloaded. roleResults: the
+// same recognizeGstSheets()-derived map the caller already computed,
+// needed for column-ambiguity resolution below.
+async function mentorHandleGstr2aWorkflow(context, workflow, sheets, roleResults) {
+  // Whether output sheets already exist only changes the PROPOSAL'S
+  // WORDING (Generate vs Regenerate) below — it no longer skips the scan
+  // outright. Skipping unconditionally meant a workbook that already had
+  // generated sheets could never pick up a later fix to this pipeline
+  // (freeze panes, formatting, a corrected column) short of the user
+  // manually deleting 'GST - Summary' first, which is a confusing dead
+  // end, not a feature.
+  const alreadyGenerated = sheets.items.some((s) => s.name === "GST - Summary");
+
+  const gstr2aSheet = workflow.sheets.gstr2a;
+  const booksSheet = workflow.sheets.purchaseRegister;
+  const key = mentorGstWorkbookKey(gstr2aSheet.sheetName, booksSheet.sheetName);
+  if (mentorGstHandledThisSession.has(key)) {
+    console.log("MENTOR GST reconciliation: '" + key + "' already accepted/dismissed this session — skipping");
+    return;
+  }
+
+  // Has the underlying 2A/Books data actually changed since MENTOR last
+  // generated these sheets? If the output sheets still exist AND the data
+  // hasn't moved, stay completely silent — no proposal card, no re-scan
+  // noise, no Audit Log entry. This is what makes a plain Excel
+  // close/reopen with zero edits a no-op instead of re-running the whole
+  // pipeline and re-prompting every single session.
+  const hashSettingKey = mentorGstDataHashSettingKey(gstr2aSheet.sheetName, booksSheet.sheetName);
+  const currentDataHash = computeGstSourceDataHash(gstr2aSheet.result.values, booksSheet.result.values);
+  const hashSetting = context.workbook.settings.getItemOrNullObject(hashSettingKey);
+  hashSetting.load("value");
+  await context.sync();
+  const storedDataHash = hashSetting.isNullObject ? null : hashSetting.value;
+
+  if (alreadyGenerated && storedDataHash === currentDataHash) {
+    // Silent for the REGENERATE PROMPT specifically — nothing needs
+    // regenerating. The persistent Top Issues/summary card is a SEPARATE
+    // concern from that prompt and should still show whenever generated
+    // sheets exist, read directly off those sheets (no re-run, no write,
+    // no Audit Log entry) rather than tied to the accept flow the way it
+    // used to be — that coupling was the actual bug: the "stay silent"
+    // fix suppressed the summary along with the prompt, since both used
+    // to only ever get populated as a side effect of clicking
+    // Generate/Regenerate.
+    console.log("MENTOR GST reconciliation: '" + key + "' — source data unchanged since the last generation; regenerate prompt stays silent, summary still shown");
+    const quietProposal = mentorComputeGstReconciliation(gstr2aSheet, booksSheet);
+    await mentorShowPersistentGstSummary(context, quietProposal, null);
+    return;
+  }
+
+  console.log(
+    "MENTOR GST reconciliation: workflow recognized — 2A='" + gstr2aSheet.sheetName + "', Books='" + booksSheet.sheetName + "'. " +
+    (storedDataHash === null ? "No prior generation recorded." : storedDataHash === currentDataHash ? "Data unchanged, but output sheets are missing." : "Source data has changed since the last generation.") +
+    " Resolving columns..."
+  );
+
+  // Every field a current or future rule depends on gets resolved here —
+  // from column memory where possible, otherwise queued as a blocking
+  // prompt. No Generate/Regenerate proposal is computed (let alone shown)
+  // until every ambiguous/missing-required field on BOTH sheets is
+  // resolved — this is what stops a repeat of the Tally CGST bug from
+  // ever reaching a proposal silently.
+  const clientId = mentorGetColumnMemoryClientId(context.workbook.name);
+  const resolution = await mentorResolveGstColumns({ clientId, gstr2aSheet, booksSheet, roleResults });
+
+  if (resolution.blocked) {
+    mentorHideGstProposalCard();
+    mentorPendingGstProposal = null;
+    console.log(
+      "MENTOR GST reconciliation: '" + key + "' blocked — " + resolution.pendingPrompts.length +
+      " column(s) need confirmation before reconciliation can run: " +
+      resolution.pendingPrompts.map((p) => p.sheetName + "::" + p.fieldName).join(", ")
+    );
+    mentorShowColumnMemoryQueue(resolution.pendingPrompts, mentorScanForGstReconciliation, mentorGstAppendAuditLogRow, mentorGstLogAction);
+    return;
+  }
+  mentorHideColumnMemoryQueue(); // a previously-blocked pair is now fully resolved — clear that UI if it was showing
+
+  // gstr2aSheet/booksSheet's .result.columns are shallow-merged with the
+  // newly resolved fields before being handed to
+  // mentorComputeGstReconciliation() — every downstream detector and
+  // gst-report-writer.js keeps reading a plain columns object, identical
+  // shape to what identifyGstColumns() has always returned.
+  const resolvedGstr2aSheet = { ...gstr2aSheet, result: { ...gstr2aSheet.result, columns: { ...gstr2aSheet.result.columns, ...resolution.resolvedColumns.gstr2a } } };
+  const resolvedBooksSheet = { ...booksSheet, result: { ...booksSheet.result, columns: { ...booksSheet.result.columns, ...resolution.resolvedColumns.books } } };
+
+  console.log("MENTOR GST reconciliation: '" + key + "' — columns resolved, computing...");
+  const proposal = mentorComputeGstReconciliation(resolvedGstr2aSheet, resolvedBooksSheet);
+  proposal.alreadyGenerated = alreadyGenerated;
+  proposal.dataHashSettingKey = hashSettingKey;
+  proposal.currentDataHash = currentDataHash;
+  mentorPendingGstProposal = proposal;
+
+  if (alreadyGenerated) {
+    // Data has changed but sheets already exist — show the persistent
+    // summary (from the LAST generation, clearly labeled as such) WITH
+    // the regenerate banner on top, rather than replacing the summary
+    // with a bare prompt.
+    await mentorShowPersistentGstSummary(context, proposal, proposal);
+  } else {
+    // Never generated at all — nothing to read back yet.
+    mentorShowGstProposalCard(proposal);
   }
 }
 

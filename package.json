@@ -70,6 +70,7 @@
     "test:gst-source-data-hash": "node src/taskpane/gst-source-data-hash-test.js",
     "test:gst-topissue-readback": "node src/taskpane/gst-report-writer-topissue-readback-test.js",
     "test:gst-reconciliation-ui": "node src/taskpane/mentor-gst-reconciliation-ui-test.js",
+    "test:gst2b-reconciliation-ui": "node src/taskpane/mentor-gst2b-reconciliation-ui-test.js",
     "test:gst-role-interpretation-ui": "node src/taskpane/mentor-gst-role-interpretation-ui-test.js",
     "test:gst-row-reference": "node src/taskpane/gst-report-writer-row-reference-test.js",
     "test:gst-explain-reasons": "node src/taskpane/gst-report-writer-explain-reasons-test.js",
