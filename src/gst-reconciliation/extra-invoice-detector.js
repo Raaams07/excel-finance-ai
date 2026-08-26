@@ -472,5 +472,16 @@ function detectInvoiceLevelExtras(gstr2aInput, booksInput, options) {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { detectInvoiceLevelExtras, normalizeNumericIdentifier, TIEBREAK_AMOUNT_TOLERANCE, TIEBREAK_DATE_TOLERANCE_DAYS };
+  module.exports = {
+    detectInvoiceLevelExtras,
+    normalizeNumericIdentifier,
+    TIEBREAK_AMOUNT_TOLERANCE,
+    TIEBREAK_DATE_TOLERANCE_DAYS,
+    // Generic bipartite "mutually unique" pairing — exported so sibling
+    // workflow-specific detectors (e.g. the GSTR-2B-vs-Books equivalent of
+    // this file) can reuse the exact same subtle matching logic rather
+    // than re-deriving it, the same way this file itself reuses cross-
+    // sheet-wrong-head-detector.js's index-building primitives.
+    resolveMutuallyUniquePairs,
+  };
 }
