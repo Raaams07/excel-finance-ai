@@ -457,6 +457,17 @@ function normalizeRatePercentIndependent(raw) {
 // Independently re-derives everything detectRateMismatch() computes for
 // ONE row, straight from the raw sheet -- never from the detector's
 // already-computed flagged-item fields.
+//
+// Mirrors rate-mismatch-detector.js's own combined-tax-mode extension
+// (added when that detector was extended for GSTR-2B's raw-export shape
+// -- see gstr2b-vs-books-reconciler.js's docstring for the real shape
+// this covers): when no split IGST/CGST/SGST is resolved at all, falls
+// back to a combined `taxAmount` column instead of silently reading 0.
+// columns.taxAmount is checked with loose == null (not === null), same
+// footgun-avoidance as the real detector's own fix -- a columns object
+// that simply omits the key (every 2A caller, since taxAmount never
+// existed as a field until GSTR-2B needed it) must be treated exactly
+// like "not identified", not like "identified with a zero value".
 function independentlyComputeRateMismatchRow(dataRows, columns, rowIndex) {
   const row = dataRows[rowIndex];
   if (!row) return null;
@@ -465,7 +476,8 @@ function independentlyComputeRateMismatchRow(dataRows, columns, rowIndex) {
   const igst = columns.igst !== null && columns.igst !== undefined ? toNumberIndependent(row[columns.igst]) : 0;
   const cgst = columns.cgst !== null && columns.cgst !== undefined ? toNumberIndependent(row[columns.cgst]) : 0;
   const sgst = columns.sgst !== null && columns.sgst !== undefined ? toNumberIndependent(row[columns.sgst]) : 0;
-  const actualTotalTax = roundTo2Independent(igst + cgst + sgst);
+  const hasSplitTax = (columns.igst !== null && columns.igst !== undefined) || (columns.cgst !== null && columns.cgst !== undefined) || (columns.sgst !== null && columns.sgst !== undefined);
+  const actualTotalTax = hasSplitTax ? roundTo2Independent(igst + cgst + sgst) : roundTo2Independent(columns.taxAmount != null ? toNumberIndependent(row[columns.taxAmount]) : 0);
   const expectedTotalTax = roundTo2Independent((taxableValue * ratePercent) / 100);
   const difference = roundTo2Independent(actualTotalTax - expectedTotalTax);
   return { taxableValue, ratePercent, expectedTotalTax, actualTotalTax, difference };

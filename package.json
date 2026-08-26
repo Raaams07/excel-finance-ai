@@ -51,6 +51,7 @@
     "test:gst-validation": "node src/gst-reconciliation/gst-validation-test.js",
     "test:gst-cross-sheet-column-search": "node src/gst-reconciliation/gst-cross-sheet-column-search-test.js",
     "test:gst-finding-verifier": "node src/gst-reconciliation/finding-verifier-test.js",
+    "test:gst-finding-verifier-2b": "node src/gst-reconciliation/finding-verifier-2b-test.js",
     "test:gst-period-reconciliation": "node src/gst-reconciliation/gst-period-reconciliation-test.js",
     "test:gst-period-rules": "node src/gst-reconciliation/gst-period-rules-test.js",
     "test:gst-period-report-writer": "node src/taskpane/gst-period-report-writer-test.js",
