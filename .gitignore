@@ -37,6 +37,7 @@ src/demo-data/display.xls portal.xls
 src/demo-data/reco.xlsx
 src/demo-data/Purchase reco.xlsx
 src/demo-data/Input Reco (Autosaved).xlsx
+src/demo-data/GST WORKINGS 24-25.xlsx
 src/gst-reconciliation/ground-truth/
 
 # Local Anthropic API key for the vendor-suggestion proxy (server/mentor-suggestions-proxy.js) — never committed

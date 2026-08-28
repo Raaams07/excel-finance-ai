@@ -46,16 +46,65 @@ function isHeaderShapedRow(row) {
   return textCells.length / nonBlank.length >= 0.6;
 }
 
+// Once at least one candidate is found, keep scanning up to this many MORE
+// rows looking for a WIDER one before settling — bounded so a real header
+// buried deep in a huge sheet is never mistaken for one sitting near the
+// top, while still being generous enough for the real-world case this
+// exists to fix (see below).
+const HEADER_WIDER_CANDIDATE_SEARCH_WINDOW = 20;
+
+// A real header row is virtually always the WIDEST header-shaped row near
+// the top of a sheet — real hand-built practitioner workpapers routinely
+// have narrow title/section-label/dropdown-legend rows ABOVE the actual
+// table (e.g. a lone "Scope: FY 2024-25" cell, or a 2-cell "Yes"/"No"
+// data-validation source list) that pass the same coarse "mostly text, 2+
+// cells, something non-blank follows" shape test a real header does —
+// confirmed on a real client workpaper where the genuine header (18-50
+// non-blank cells, matching the data rows immediately below it) sat 2-5
+// rows below a narrow false-positive candidate (2-4 non-blank cells,
+// followed immediately by a sharp drop-off, not real tabular data).
+// First-match-wins previously landed on the narrow decoy every time.
+//
+// But "widest wins" alone over-corrects: real transactional GST data is
+// itself often majority-text (GSTINs held as strings, party names, period
+// labels, Yes/No flags), so a genuine DATA row can pass the same >=60%
+// text shape test as a header AND be as wide or wider than the real
+// header — confirmed on the same real workpaper, where a data row one
+// column wider than the true header outscored it on width alone and got
+// wrongly selected.
+//
+// The reliable extra signal is that a real header is *purely* text — every
+// non-blank cell is a label, never a value that parses as a number —
+// whereas a data row mixes text fields with numeric ones (amounts, rates)
+// even when it clears the 60% threshold. So: among header-shaped +
+// data-below candidates within the window, prefer the WIDEST one that is
+// 100% text; only fall back to the first candidate overall (the original,
+// pre-width-fix behavior) if no candidate in the window is purely text —
+// keeping that case exactly as reliable as it was before this fix.
 function findHeaderRowIndex(values) {
+  let firstCandidateIndex = -1;
+  let bestPureTextIndex = -1;
+  let bestPureTextWidth = -1;
+
   for (let i = 0; i < values.length; i++) {
+    if (firstCandidateIndex !== -1 && i > firstCandidateIndex + HEADER_WIDER_CANDIDATE_SEARCH_WINDOW) break;
     if (!isHeaderShapedRow(values[i])) continue;
 
     const hasDataBelow = values.slice(i + 1, i + 6).some((r) => r.some((c) => !isBlankCell(c)));
     if (!hasDataBelow) continue;
 
-    return i;
+    if (firstCandidateIndex === -1) firstCandidateIndex = i;
+
+    const nonBlank = values[i].filter((c) => !isBlankCell(c));
+    const isPureText = nonBlank.every((c) => typeof c === "string" && isNaN(Number(c)));
+
+    if (isPureText && nonBlank.length > bestPureTextWidth) {
+      bestPureTextWidth = nonBlank.length;
+      bestPureTextIndex = i;
+    }
   }
-  return -1;
+
+  return bestPureTextIndex !== -1 ? bestPureTextIndex : firstCandidateIndex;
 }
 
 // ---------------------------------------------------------------
