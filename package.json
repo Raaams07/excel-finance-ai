@@ -30,6 +30,7 @@
     "test:gst-reconciliation": "node src/gst-reconciliation/gst-reconciliation-test.js",
     "test:gstr2b-vs-books-reconciler": "node src/gst-reconciliation/gstr2b-vs-books-reconciler-test.js",
     "test:gst-role-recognizer": "node src/gst-reconciliation/gst-role-recognizer-test.js",
+    "test:gst-mid-process-plausibility": "node src/gst-reconciliation/gst-mid-process-plausibility-check-test.js",
     "test:gst-wrong-head": "node src/gst-reconciliation/wrong-head-detector-test.js",
     "test:gst-wrong-head-2b": "node src/gst-reconciliation/wrong-head-detector-2b-test.js",
     "test:gst-cross-sheet-wrong-head": "node src/gst-reconciliation/cross-sheet-wrong-head-detector-test.js",

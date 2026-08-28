@@ -15,7 +15,7 @@
  * Run with: node src/gst-reconciliation/gst-role-recognizer-test.js
  */
 
-const { recognizeGstRole } = require("./gst-role-recognizer.js");
+const { recognizeGstRole, findContradictingRoleSignal } = require("./gst-role-recognizer.js");
 const { extractSheetSignals } = require("../sheet-classifier/signal-extractor.js");
 
 let failures = 0;
@@ -93,11 +93,86 @@ function runPurchaseRegisterShapeUnaffected() {
   console.log("");
 }
 
+// The ambiguous-role fallback (mentor-gst-role-interpretation-ui.js) relies
+// on ambiguousBetween being set exactly when a gstr2a/gstr2b result isn't
+// trustworthy enough to auto-classify without asking — confirmed here
+// against the SAME fixture shapes above, real evidence a split-tax 2B
+// reconciliation export with no other 2B marker scores identically to a
+// genuine, unambiguous 2A file (both gstr2a:14/gstr2b:11, margin 3) yet one
+// really is 2B — exactly the case the recognizer itself can't tell apart.
+function runAmbiguousBetweenFlag() {
+  console.log("-- ambiguousBetween: set only for medium-confidence gstr2a/gstr2b, never elsewhere --\n");
+
+  const genuine2aShape = recognize([
+    ["GSTIN of supplier", "Trade/Legal name", "Invoice Details", "Place of supply", "Taxable Value (₹)", "IGST", "CGST", "SGST", "GSTR-1 Filing Period"],
+    ["29AAAPL2356Q1Z8", "Fictional Vendor Pvt Ltd", "INV/0001", "29-Karnataka", 10000, 0, 900, 900, "042024"],
+  ]);
+  assert(
+    Array.isArray(genuine2aShape.ambiguousBetween) && genuine2aShape.ambiguousBetween.sort().join(",") === "gstr2a,gstr2b",
+    `medium-confidence gstr2a result (margin ${genuine2aShape.scores.gstr2a - genuine2aShape.scores.gstr2b}) still flags ambiguousBetween (got ${JSON.stringify(genuine2aShape.ambiguousBetween)}) — same score pattern seen on a real client 2B export that was silently misclassified`
+  );
+
+  const highConfidence2bShape = recognize([
+    ["Supplier Name", "GSTIN", "Get in period", "Reconcile in period", "Invoice No", "Taxable Value", "IGST", "CGST", "SGST"],
+    ["Fictional Vendor Pvt Ltd", "29AAAPL2356Q1Z8", "Apr-24", "May-24", "INV/0001", 10000, 0, 900, 900],
+  ]);
+  assert(
+    highConfidence2bShape.confidence === "high" && highConfidence2bShape.ambiguousBetween === null,
+    `high-confidence gstr2b result (margin ${highConfidence2bShape.scores.gstr2b - highConfidence2bShape.scores.gstr2a}) leaves ambiguousBetween null — stays fully automatic`
+  );
+
+  const purchaseRegisterShape = recognize([
+    ["Date", "Voucher No.", "Particulars", "GSTIN", "Taxable Value", "CGST", "SGST"],
+    ["01-Apr-24", "PV/001", "Fictional Vendor Pvt Ltd", "29AAAPL2356Q1Z8", 10000, 900, 900],
+  ]);
+  assert(purchaseRegisterShape.ambiguousBetween === null, "purchase_register result never sets ambiguousBetween (not a gstr2a/gstr2b pair)");
+
+  console.log("");
+}
+
+// findContradictingRoleSignal() is what the ambiguous-role prompt's
+// post-answer sanity check calls — must fire on the exact structural
+// evidence that argues against a role, and stay silent when a sheet
+// genuinely has none of it.
+function runContradictionSignal() {
+  console.log("-- findContradictingRoleSignal: flags a role choice that contradicts the sheet's own columns --\n");
+
+  const combinedTaxColumns = recognize([
+    ["GSTIN of supplier", "Trade/Legal name", "Invoice Details", "Place of supply", "Taxable Value (₹)", "Tax Amount", "GSTR-1/1A/IFF/GSTR-5 Period"],
+    ["29AAAPL2356Q1Z8", "Fictional Vendor Pvt Ltd", "INV/0001", "29-Karnataka", 10000, 1800, "042024"],
+  ]).columns;
+  const contradictionForGstr2a = findContradictingRoleSignal("gstr2a", combinedTaxColumns);
+  assert(
+    contradictionForGstr2a !== null && contradictionForGstr2a.weight <= -4,
+    `choosing gstr2a for a sheet with a combined Tax Amount column surfaces a contradiction (got ${JSON.stringify(contradictionForGstr2a)})`
+  );
+
+  const cleanGstr2aColumns = recognize([
+    ["GSTIN of supplier", "Trade/Legal name", "Invoice Details", "Place of supply", "Taxable Value (₹)", "IGST", "CGST", "SGST", "GSTR-1 Filing Period"],
+    ["29AAAPL2356Q1Z8", "Fictional Vendor Pvt Ltd", "INV/0001", "29-Karnataka", 10000, 0, 900, 900, "042024"],
+  ]).columns;
+  assert(findContradictingRoleSignal("gstr2a", cleanGstr2aColumns) === null, "choosing gstr2a for a genuinely clean 2A shape (no 2B markers) surfaces no contradiction");
+
+  const voucherColumns = recognize([
+    ["Date", "Voucher No.", "Particulars", "GSTIN", "Taxable Value", "CGST", "SGST"],
+    ["01-Apr-24", "PV/001", "Fictional Vendor Pvt Ltd", "29AAAPL2356Q1Z8", 10000, 900, 900],
+  ]).columns;
+  const contradictionForGstr2b = findContradictingRoleSignal("gstr2b", voucherColumns);
+  assert(
+    contradictionForGstr2b !== null && contradictionForGstr2b.weight <= -4,
+    `choosing gstr2b for a sheet with Voucher No./Particulars columns surfaces a contradiction (got ${JSON.stringify(contradictionForGstr2b)})`
+  );
+
+  console.log("");
+}
+
 function run() {
   runRaw2bDetailSheetShape();
   run2bReconciliationToolShape();
   runGenuine2aShapeUnaffected();
   runPurchaseRegisterShapeUnaffected();
+  runAmbiguousBetweenFlag();
+  runContradictionSignal();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

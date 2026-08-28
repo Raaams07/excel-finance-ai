@@ -60,6 +60,9 @@
   <!-- A GSTIN-shaped sheet MENTOR couldn't auto-recognize a role for — invites the user to describe it, then optionally asks AI to match it to a known role. Never blocks anything by itself; only shown alongside sheets that still need it. -->
   <div id="mentor-gst-role-interpretation-prompt" style="display:none; margin-bottom:10px;"></div>
 
+  <!-- A sheet MENTOR scored close between two already-known roles (e.g. GSTR-2A vs GSTR-2B) — too close to auto-classify with confidence. Same card pattern as the prompt above, but a closed 2-choice pick instead of free text, since both candidates are already known. -->
+  <div id="mentor-gst-ambiguous-role-prompt" style="display:none; margin-bottom:10px;"></div>
+
   <!-- Top Issues search — a STABLE element outside mentor-gst-reconciliation-prompt on
        purpose: that container's innerHTML gets fully replaced on every re-render, which
        would destroy an input living inside it and drop keyboard focus on every keystroke.

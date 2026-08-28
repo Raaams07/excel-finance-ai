@@ -26,7 +26,7 @@
  * stays scoped to the one workbook the user actually confirmed it in.
  */
 
-const { GST_ROLES, ROLE_LABELS } = require("../gst-reconciliation/gst-role-recognizer.js");
+const { GST_ROLES, ROLE_LABELS, findContradictingRoleSignal } = require("../gst-reconciliation/gst-role-recognizer.js");
 
 const SHEET_ROLE_INTERPRETATION_PROXY_URL = "http://localhost:3001/api/sheet-role-interpretation";
 const SETTING_KEY_PREFIX = "mentor-gst-role-override::";
@@ -81,6 +81,243 @@ function identifyUnresolvedGstinSheets(roleResultsBySheet) {
     .filter(([sheetName, r]) => r.role === "unknown" && r.columns.gstin !== null && !mentorDismissedRoleInterpretationThisSession.has(sheetName))
     .map(([sheetName]) => sheetName);
 }
+
+/*
+ * -- Ambiguous-role fallback (gstr2a vs gstr2b, both already known) --
+ *
+ * A DIFFERENT gap from the free-text flow above: here the sheet ISN'T
+ * unrecognized — gst-role-recognizer.js already scored it against two
+ * roles it knows perfectly well, just too close together to auto-trust
+ * (see ambiguousBetween in recognizeGstRole()). So instead of open-ended
+ * free text, this shows a closed 2-choice pick between the two candidates
+ * it already has, then a lightweight sanity check: does the user's own
+ * pick contradict one of that role's own strong-negative scoring rules
+ * (the exact rule the recognizer itself would use to argue against it)?
+ * If so, a non-blocking warning is shown before the answer is remembered —
+ * never silently trusting an answer that contradicts the sheet's own
+ * structure, but never overriding the user's judgment either.
+ *
+ * A SECOND trigger for this same prompt lives one layer up (see
+ * gst-mid-process-plausibility-check.js, wired in from mentor-gst-
+ * reconciliation-ui.js): a sheet that scored CONFIDENTLY can still turn
+ * out wrong, only visible once actual reconciliation results look
+ * implausible. That path seeds this file's state directly into the
+ * "contradiction" stage (see mentorShowGstAmbiguousRolePrompt's
+ * seedAsContradiction param) rather than the initial 2-button choice,
+ * since there's already a working assumption worth showing "Keep X /
+ * Switch to Y" against, not a blank slate. Both triggers write to the
+ * SAME per-workbook override store, so applyGstAmbiguousRoleOverrides
+ * below deliberately checks every gstr2a/gstr2b-recognized sheet, not just
+ * ones currently carrying ambiguousBetween — a mid-process-triggered
+ * override must still be found on the NEXT scan, by which point the
+ * sheet's role is confident again and ambiguousBetween is no longer set.
+ */
+
+const SETTING_KEY_PREFIX_AMBIGUOUS = "mentor-gst-ambiguous-role-override::";
+
+async function readGstAmbiguousRoleOverride(context, sheetName) {
+  const setting = context.workbook.settings.getItemOrNullObject(SETTING_KEY_PREFIX_AMBIGUOUS + sheetName);
+  setting.load("value");
+  await context.sync();
+  return setting.isNullObject ? null : setting.value;
+}
+
+async function writeGstAmbiguousRoleOverride(context, sheetName, overrideValue) {
+  context.workbook.settings.add(SETTING_KEY_PREFIX_AMBIGUOUS + sheetName, overrideValue);
+  await context.sync();
+}
+
+// roleResultsBySheet: recognizeGstSheets()-derived map, expected to already
+// have applyGstRoleOverrides() applied. Returns a NEW object where any
+// sheet carrying ambiguousBetween has its role replaced by a previously-
+// confirmed per-workbook answer, if one exists — confidence "manual"
+// (matching the existing override convention), plus
+// overriddenDespiteContradiction / contradictionNote when the user
+// proceeded past the sanity-check warning, so the report writer can leave
+// a footnote. Sheets with no stored answer yet come back untouched (still
+// carrying ambiguousBetween) so identifyUnresolvedAmbiguousSheets finds
+// them.
+async function applyGstAmbiguousRoleOverrides(context, roleResultsBySheet) {
+  const result = {};
+  for (const [sheetName, roleResult] of Object.entries(roleResultsBySheet)) {
+    // Eligible for a lookup if the sheet is currently flagged ambiguous OR
+    // if it's confidently gstr2a/gstr2b — the latter covers a
+    // mid-process-triggered override from a PRIOR scan, where the sheet
+    // scored confidently and only turned out wrong once reconciliation
+    // results looked implausible (see this section's docstring above).
+    const eligibleForOverrideLookup = !!roleResult.ambiguousBetween || roleResult.role === "gstr2a" || roleResult.role === "gstr2b";
+    if (!eligibleForOverrideLookup) {
+      result[sheetName] = roleResult;
+      continue;
+    }
+    const override = await readGstAmbiguousRoleOverride(context, sheetName);
+    if (!override) {
+      result[sheetName] = roleResult;
+      continue;
+    }
+    result[sheetName] = {
+      ...roleResult,
+      role: override.role,
+      label: ROLE_LABELS[override.role],
+      confidence: "manual",
+      overridden: true,
+      ambiguousBetween: null,
+      overriddenDespiteContradiction: !!override.overriddenDespiteContradiction,
+      contradictionNote: override.contradictionNote || null,
+    };
+  }
+  return result;
+}
+
+// Sheets still carrying ambiguousBetween after overrides are applied —
+// worth prompting about right now, before workflow identification runs, so
+// a workflow never silently completes using a guessed-at role.
+function identifyUnresolvedAmbiguousSheets(roleResultsBySheet) {
+  return Object.entries(roleResultsBySheet)
+    .filter(([, r]) => !!r.ambiguousBetween)
+    .map(([sheetName, r]) => ({ sheetName, candidates: r.ambiguousBetween, columns: r.columns }));
+}
+
+// sheetName -> { stage: "choosing" | "contradiction", chosenRole, contradiction }
+const mentorAmbiguousRoleState = new Map();
+let mentorAmbiguousRoleOnResolved = null;
+let mentorAmbiguousRoleActiveSheets = []; // [{sheetName, candidates, columns}, ...] — set once by mentorShowGstAmbiguousRolePrompt
+
+function mentorRenderGstAmbiguousRolePrompt(sheets) {
+  const container = document.getElementById("mentor-gst-ambiguous-role-prompt");
+  if (!container) return;
+
+  if (sheets.length === 0) {
+    container.style.display = "none";
+    container.innerHTML = "";
+    return;
+  }
+
+  let html = "<div style=\"font-family:'Inter','Segoe UI',sans-serif;background:#FFFFFF;border:1px solid var(--line);border-left:4px solid #7A5FD1;padding:10px 10px 10px 12px;border-radius:6px;font-size:12px;line-height:1.5;color:var(--ink);\">";
+
+  sheets.forEach(({ sheetName, candidates, seedAsContradiction }, index) => {
+    // Two entry points into the same "contradiction" stage: the upfront
+    // flow starts at "choosing" and only reaches here after the user picks
+    // a role that contradicts a structural signal. The mid-process
+    // plausibility check (gst-mid-process-plausibility-check.js) already
+    // HAS a working assumption when it fires — reconciliation already ran
+    // under it — so it seeds straight into "Keep X / Switch to Y" instead
+    // of a blank 2-button choice, via seedAsContradiction.
+    if (!mentorAmbiguousRoleState.has(sheetName)) {
+      mentorAmbiguousRoleState.set(
+        sheetName,
+        seedAsContradiction ? { stage: "contradiction", chosenRole: seedAsContradiction.chosenRole, contradiction: seedAsContradiction.contradiction } : { stage: "choosing", chosenRole: null, contradiction: null }
+      );
+    }
+    const s = mentorAmbiguousRoleState.get(sheetName);
+    const isLast = index === sheets.length - 1;
+    const [roleA, roleB] = candidates;
+
+    html += isLast ? "<div>" : "<div style='margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--line);'>";
+
+    if (s.stage === "contradiction") {
+      const otherRole = candidates.find((r) => r !== s.chosenRole);
+      html +=
+        s.contradiction.kind === "implausible_results"
+          ? "<div style='margin-bottom:6px;'>Note: reconciliation results for <b>'" + mentorRoleInterpretationEscapeHtml(sheetName) + "'</b> look implausible assuming " +
+            mentorRoleInterpretationEscapeHtml(ROLE_LABELS[s.chosenRole]) + " — " + mentorRoleInterpretationEscapeHtml(s.contradiction.label) + ". This might mean it's actually " +
+            mentorRoleInterpretationEscapeHtml(ROLE_LABELS[otherRole]) + ".</div>"
+          : "<div style='margin-bottom:6px;'>Note: <b>'" + mentorRoleInterpretationEscapeHtml(sheetName) + "'</b> " + mentorRoleInterpretationEscapeHtml(s.contradiction.label) +
+            " — that's usually a sign of " + mentorRoleInterpretationEscapeHtml(ROLE_LABELS[otherRole]) + ", not " + mentorRoleInterpretationEscapeHtml(ROLE_LABELS[s.chosenRole]) +
+            ". You picked " + mentorRoleInterpretationEscapeHtml(ROLE_LABELS[s.chosenRole]) + ".</div>";
+      html += "<div>";
+      html +=
+        "<button onclick='mentorGstConfirmAmbiguousRoleDespiteWarning(" + JSON.stringify(sheetName) + ")' style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;margin-right:6px;padding:3px 10px;background:var(--ink-soft);color:var(--paper);border:none;border-radius:4px;cursor:pointer;font-size:11px;\">Keep " +
+        mentorRoleInterpretationEscapeHtml(ROLE_LABELS[s.chosenRole]) + "</button>";
+      html +=
+        "<button onclick='mentorGstSwitchAmbiguousRole(" + JSON.stringify(sheetName) + "," + JSON.stringify(otherRole) + ")' style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;padding:3px 10px;background:#7A5FD1;color:#FFFFFF;border:none;border-radius:4px;cursor:pointer;font-size:11px;\">Switch to " +
+        mentorRoleInterpretationEscapeHtml(ROLE_LABELS[otherRole]) + "</button>";
+      html += "</div>";
+    } else {
+      html +=
+        "<div style='margin-bottom:6px;'>MENTOR scored <b>'" + mentorRoleInterpretationEscapeHtml(sheetName) + "'</b> too close to call between " +
+        mentorRoleInterpretationEscapeHtml(ROLE_LABELS[roleA]) + " and " + mentorRoleInterpretationEscapeHtml(ROLE_LABELS[roleB]) + " to auto-classify confidently. Which is it?</div>";
+      html += "<div>";
+      html +=
+        "<button onclick='mentorGstChooseAmbiguousRole(" + JSON.stringify(sheetName) + "," + JSON.stringify(roleA) + ")' style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;margin-right:6px;padding:3px 10px;background:#7A5FD1;color:#FFFFFF;border:none;border-radius:4px;cursor:pointer;font-size:11px;\">" +
+        mentorRoleInterpretationEscapeHtml(ROLE_LABELS[roleA]) + "</button>";
+      html +=
+        "<button onclick='mentorGstChooseAmbiguousRole(" + JSON.stringify(sheetName) + "," + JSON.stringify(roleB) + ")' style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;padding:3px 10px;background:#7A5FD1;color:#FFFFFF;border:none;border-radius:4px;cursor:pointer;font-size:11px;\">" +
+        mentorRoleInterpretationEscapeHtml(ROLE_LABELS[roleB]) + "</button>";
+      html += "</div>";
+    }
+
+    html += "</div>";
+  });
+
+  html += "</div>";
+  container.innerHTML = html;
+  container.style.display = "block";
+}
+
+function mentorRerenderGstAmbiguousRolePrompt() {
+  mentorRenderGstAmbiguousRolePrompt(mentorAmbiguousRoleActiveSheets);
+}
+
+function mentorShowGstAmbiguousRolePrompt(sheets, onResolved) {
+  mentorAmbiguousRoleOnResolved = onResolved;
+  mentorAmbiguousRoleActiveSheets = sheets;
+  mentorRerenderGstAmbiguousRolePrompt();
+}
+
+function mentorHideGstAmbiguousRolePrompt() {
+  const container = document.getElementById("mentor-gst-ambiguous-role-prompt");
+  if (container) {
+    container.style.display = "none";
+    container.innerHTML = "";
+  }
+}
+
+async function mentorFinalizeAmbiguousRoleChoice(sheetName, role, overriddenDespiteContradiction, contradictionNote) {
+  await Excel.run(async (context) => {
+    await writeGstAmbiguousRoleOverride(context, sheetName, { role, overriddenDespiteContradiction, contradictionNote });
+  });
+  mentorAmbiguousRoleState.delete(sheetName);
+  mentorAmbiguousRoleActiveSheets = mentorAmbiguousRoleActiveSheets.filter((s) => s.sheetName !== sheetName);
+  if (mentorAmbiguousRoleActiveSheets.length === 0) {
+    mentorHideGstAmbiguousRolePrompt();
+  } else {
+    mentorRerenderGstAmbiguousRolePrompt();
+  }
+  if (mentorAmbiguousRoleOnResolved) mentorAmbiguousRoleOnResolved();
+}
+
+window.mentorGstChooseAmbiguousRole = async function (sheetName, role) {
+  const entry = mentorAmbiguousRoleActiveSheets.find((s) => s.sheetName === sheetName);
+  const contradiction = entry ? findContradictingRoleSignal(role, entry.columns) : null;
+
+  if (contradiction) {
+    mentorAmbiguousRoleState.set(sheetName, { stage: "contradiction", chosenRole: role, contradiction });
+    mentorRerenderGstAmbiguousRolePrompt();
+    return;
+  }
+
+  await mentorFinalizeAmbiguousRoleChoice(sheetName, role, false, null);
+};
+
+window.mentorGstConfirmAmbiguousRoleDespiteWarning = async function (sheetName) {
+  const s = mentorAmbiguousRoleState.get(sheetName);
+  if (!s || s.stage !== "contradiction") return;
+  await mentorFinalizeAmbiguousRoleChoice(sheetName, s.chosenRole, true, s.contradiction.label);
+};
+
+window.mentorGstSwitchAmbiguousRole = async function (sheetName, newRole) {
+  const entry = mentorAmbiguousRoleActiveSheets.find((s) => s.sheetName === sheetName);
+  // Symmetric case: switching also contradicts (rare, but handled the same
+  // way rather than assuming the "other" role is always clean).
+  const contradiction = entry ? findContradictingRoleSignal(newRole, entry.columns) : null;
+  if (contradiction) {
+    mentorAmbiguousRoleState.set(sheetName, { stage: "contradiction", chosenRole: newRole, contradiction });
+    mentorRerenderGstAmbiguousRolePrompt();
+    return;
+  }
+  await mentorFinalizeAmbiguousRoleChoice(sheetName, newRole, false, null);
+};
 
 function mentorRenderGstRoleInterpretationPrompt(sheetNames) {
   const container = document.getElementById("mentor-gst-role-interpretation-prompt");
@@ -224,5 +461,10 @@ if (typeof module !== "undefined" && module.exports) {
     mentorShowGstRoleInterpretationPrompt,
     mentorHideGstRoleInterpretationPrompt,
     SETTING_KEY_PREFIX,
+    applyGstAmbiguousRoleOverrides,
+    identifyUnresolvedAmbiguousSheets,
+    mentorShowGstAmbiguousRolePrompt,
+    mentorHideGstAmbiguousRolePrompt,
+    SETTING_KEY_PREFIX_AMBIGUOUS,
   };
 }

@@ -37,11 +37,22 @@ const { detectRcmForSheet } = require("../gst-reconciliation/rcm-detector.js");
 const { detectIneligibleItcForSheet } = require("../gst-reconciliation/ineligible-itc-detector.js");
 const { findDuplicateInvoices } = require("../gst-reconciliation/duplicate-invoice-detector.js");
 const { runStandingValidators } = require("../gst-reconciliation/gst-validation.js");
-const { writeGstReconciliationReport, GST_REPORT_SHEET_NAMES, GST_EXPLAIN_SHEET_NAMES, explainGstRow, appendIneligibleItcVendorSuggestions, readGstTopIssuesFromExistingSheets } = require("./gst-report-writer.js");
+const { writeGstReconciliationReport, GST_REPORT_SHEET_NAMES, GST_EXPLAIN_SHEET_NAMES, explainGstRow, appendIneligibleItcVendorSuggestions, readGstTopIssuesFromExistingSheets, buildStepTwoTotals } = require("./gst-report-writer.js");
+const { buildGstSummary } = require("../gst-reconciliation/gst-summary-builder.js");
+const { checkMidProcessRolePlausibility } = require("../gst-reconciliation/gst-mid-process-plausibility-check.js");
 const { extractDistinctVendors } = require("./ineligible-itc-vendor-extraction.js");
 const { MENTOR_OWNED_SHEET_NAMES } = require("./mentor-sheet-memory-ui.js");
 const { mentorResolveGstColumns, mentorShowColumnMemoryQueue, mentorHideColumnMemoryQueue, COLUMN_MEMORY_SHEET_NAME } = require("./mentor-column-memory-ui.js");
-const { applyGstRoleOverrides, identifyUnresolvedGstinSheets, mentorShowGstRoleInterpretationPrompt, mentorHideGstRoleInterpretationPrompt } = require("./mentor-gst-role-interpretation-ui.js");
+const {
+  applyGstRoleOverrides,
+  identifyUnresolvedGstinSheets,
+  mentorShowGstRoleInterpretationPrompt,
+  mentorHideGstRoleInterpretationPrompt,
+  applyGstAmbiguousRoleOverrides,
+  identifyUnresolvedAmbiguousSheets,
+  mentorShowGstAmbiguousRolePrompt,
+  mentorHideGstAmbiguousRolePrompt,
+} = require("./mentor-gst-role-interpretation-ui.js");
 const { mentorExplainGstSummaryRow } = require("./mentor-gst-summary-explain.js");
 const { mentorGst2bInit, mentorHandleGstr2bWorkflow, GST2B_REPORT_SHEET_NAMES } = require("./mentor-gst2b-reconciliation-ui.js");
 
@@ -181,10 +192,31 @@ async function mentorScanForGstReconciliation() {
       }
 
       const rawRoleResults = recognizeGstSheets(rawSheets);
-      const roleResults = await applyGstRoleOverrides(context, rawRoleResults);
+      const roleResultsAfterKnownOverrides = await applyGstRoleOverrides(context, rawRoleResults);
+      const roleResults = await applyGstAmbiguousRoleOverrides(context, roleResultsAfterKnownOverrides);
       for (const [name, r] of Object.entries(roleResults)) {
         console.log("MENTOR GST reconciliation: '" + name + "' -> role: " + r.role + " (confidence: " + r.confidence + (r.overridden ? ", user-confirmed" : "") + ")");
       }
+
+      // A sheet gst-role-recognizer.js scored too close to call between two
+      // ALREADY-KNOWN roles (gstr2a vs gstr2b — see ambiguousBetween) is
+      // resolved BEFORE workflow identification runs, never after — a
+      // workflow completing using a guessed-at role would silently produce
+      // a reconciliation against the wrong government dataset. If any such
+      // sheet still has no confirmed answer, the scan stops here — the same
+      // "always ask, never guess" gate as identifyUnresolvedGstinSheets
+      // below, just for sheets that already have a name, not just an
+      // unrecognized shape.
+      const unresolvedAmbiguousSheets = identifyUnresolvedAmbiguousSheets(roleResults);
+      if (unresolvedAmbiguousSheets.length > 0) {
+        console.log(
+          "MENTOR GST reconciliation: " + unresolvedAmbiguousSheets.length + " sheet(s) too close to call between known roles — asking the user: " +
+            unresolvedAmbiguousSheets.map((s) => s.sheetName).join(", ")
+        );
+        mentorShowGstAmbiguousRolePrompt(unresolvedAmbiguousSheets, mentorScanForGstReconciliation);
+        return;
+      }
+      mentorHideGstAmbiguousRolePrompt();
 
       // identifyGstWorkflow() returns every complete workflow it finds — a
       // workbook can have 2A, 2B, and Books all recognized together, and
@@ -209,7 +241,7 @@ async function mentorScanForGstReconciliation() {
       mentorHideGstRoleInterpretationPrompt(); // at least one workflow is now complete — any leftover role-interpretation prompt is stale
 
       if (gstr2aWorkflow) await mentorHandleGstr2aWorkflow(context, gstr2aWorkflow, sheets, roleResults);
-      if (gstr2bWorkflow) await mentorHandleGstr2bWorkflow(context, gstr2bWorkflow, sheets);
+      if (gstr2bWorkflow) await mentorHandleGstr2bWorkflow(context, gstr2bWorkflow, sheets, mentorScanForGstReconciliation);
     });
   } catch (error) {
     console.error("MENTOR GST reconciliation scan error:", error);
@@ -305,6 +337,40 @@ async function mentorHandleGstr2aWorkflow(context, workflow, sheets, roleResults
 
   console.log("MENTOR GST reconciliation: '" + key + "' — columns resolved, computing...");
   const proposal = mentorComputeGstReconciliation(resolvedGstr2aSheet, resolvedBooksSheet);
+
+  // Second checkpoint, this one AFTER the numbers exist: the upfront
+  // ambiguous-role check (identifyUnresolvedAmbiguousSheets, above) only
+  // catches a bad role guess before any reconciliation runs — a sheet that
+  // scored CONFIDENTLY can still be wrong, only visible once the actual
+  // results look implausible under that assumption (see
+  // gst-mid-process-plausibility-check.js for the two signals and their
+  // thresholds). Skipped once the user has already been asked and chose to
+  // keep this role despite a warning (overriddenDespiteContradiction) —
+  // otherwise this would re-prompt on every single scan, contradicting
+  // "remembered per workbook once answered, never asked twice."
+  if (!gstr2aSheet.result.overriddenDespiteContradiction) {
+    const stepTwoTotals = buildStepTwoTotals(proposal.wrongHeadResult, proposal.crossSheetWrongHeadResult, proposal.rcmBySource, proposal.itcBySource, proposal.dupBySource, proposal.rateMismatchBySource);
+    const summary = buildGstSummary(proposal.comparisonSummary, stepTwoTotals, proposal.invoiceLevelExtrasResult);
+    const plausibility = checkMidProcessRolePlausibility(proposal.comparisonSummary, summary.totalTaxPer2A, summary.totalTaxPerBooks);
+
+    if (plausibility.implausible) {
+      const reasonText = plausibility.signals.map((s) => s.detail).join("; ");
+      console.log("MENTOR GST reconciliation: '" + key + "' — reconciliation results look implausible assuming gstr2a (" + reasonText + "); asking the user to confirm the role before proposing anything");
+      mentorShowGstAmbiguousRolePrompt(
+        [
+          {
+            sheetName: gstr2aSheet.sheetName,
+            candidates: ["gstr2a", "gstr2b"],
+            columns: gstr2aSheet.result.columns,
+            seedAsContradiction: { chosenRole: "gstr2a", contradiction: { label: reasonText, kind: "implausible_results" } },
+          },
+        ],
+        mentorScanForGstReconciliation
+      );
+      return;
+    }
+  }
+
   proposal.alreadyGenerated = alreadyGenerated;
   proposal.dataHashSettingKey = hashSettingKey;
   proposal.currentDataHash = currentDataHash;
@@ -454,9 +520,19 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
     crossSheetWrongHeadVerification.disagreementCount +
     rcmVerification.disagreementCount;
 
+  // Populated only when the user picked gstr2a for THIS sheet via the
+  // ambiguous-role prompt despite a structural signal pointing at gstr2b
+  // (see mentor-gst-role-interpretation-ui.js's contradiction sanity-check)
+  // — an audit trail for the report, not something that changes any
+  // reconciliation figure.
+  const classificationNote = gstr2aSheet.result.overriddenDespiteContradiction
+    ? { sheetName: gstr2aSheet.sheetName, chosenRole: gstr2aSheet.result.role, note: gstr2aSheet.result.contradictionNote }
+    : null;
+
   return {
     key: mentorGstWorkbookKey(gstr2aSheet.sheetName, booksSheet.sheetName),
     sheetNames: { gstr2a: gstr2aSheet.sheetName, books: booksSheet.sheetName },
+    classificationNote,
     // Needed by gst-report-writer.js to convert every detector's ROW-
     // RELATIVE index into the real Excel row number for the sheets whose
     // input isn't already a `...bySource` array carrying its own
@@ -507,6 +583,7 @@ function mentorComputeGstReconciliation(gstr2aSheet, booksSheet) {
 function buildGstReportWriterData(proposal) {
   return {
     sheetNames: proposal.sheetNames,
+    classificationNote: proposal.classificationNote,
     gstr2aHeaderRowIndex: proposal.gstr2aHeaderRowIndex,
     booksHeaderRowIndex: proposal.booksHeaderRowIndex,
     comparisonSummary: proposal.comparisonSummary,

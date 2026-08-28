@@ -48,6 +48,7 @@ const {
 } = require("./gst-report-writer.js");
 const { buildGstSummaryGstr2b } = require("../gst-reconciliation/gst-summary-builder-2b.js");
 const { hasSplitTaxColumns } = require("../gst-reconciliation/gstr2b-vs-books-reconciler.js");
+const { ROLE_LABELS } = require("../gst-reconciliation/gst-role-recognizer.js");
 
 const GST2B_REPORT_SHEET_NAMES = [
   "GST2B - Extra in Books",
@@ -517,7 +518,7 @@ async function writeVerificationFlagsSheetGstr2b(context, vendorVerification, du
    Summary sheet
    ============================================================ */
 
-async function writeSummarySheetGstr2b(context, summary, sheetNames, materialityThreshold) {
+async function writeSummarySheetGstr2b(context, summary, sheetNames, materialityThreshold, classificationNote) {
   const sheet = await getOrCreateCleanSheet(context, "GST2B - Summary");
   const splitTax = summary.taxComparisonMode === "split";
 
@@ -566,6 +567,20 @@ async function writeSummarySheetGstr2b(context, summary, sheetNames, materiality
   rows.push(["  Rule: " + MATERIALITY_PERCENT * 100 + "% of 'Total tax per 2B' (above) — items below this still appear in Top Issues, just not in the default top 5", ""]);
   rows.push(["", ""]);
   rows.push(["This is a PROPOSED reconciliation for review — nothing here has been filed, claimed, or reversed automatically. Every figure traces back to one of the sheets referenced above.", ""]);
+
+  // Audit trail: the user picked this sheet's role via the ambiguous-role
+  // prompt despite a structural signal pointing the other way (see
+  // mentor-gst-role-interpretation-ui.js's contradiction sanity-check) and
+  // chose to proceed anyway. Doesn't change any figure above — purely a
+  // record that this classification was a human override, not an
+  // auto-recognition, so a later reviewer isn't left to rediscover it.
+  if (classificationNote) {
+    rows.push(["", ""]);
+    rows.push([
+      "Classification note: '" + classificationNote.sheetName + "' was classified as " + ROLE_LABELS[classificationNote.chosenRole] + " by user override — " + classificationNote.note + ".",
+      "",
+    ]);
+  }
 
   const range = sheet.getRangeByIndexes(0, 0, rows.length, 2);
   range.values = rows;
@@ -627,7 +642,7 @@ async function writeGstReconciliationReportGstr2b(context, data) {
       data.sheetNames
     ),
   ];
-  await writeSummarySheetGstr2b(context, summary, data.sheetNames, materialityThreshold);
+  await writeSummarySheetGstr2b(context, summary, data.sheetNames, materialityThreshold, data.classificationNote);
   await context.sync();
 
   const reviewPreservation = results.reduce(

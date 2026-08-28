@@ -2,6 +2,7 @@
 
 const { isConfirmedDuplicateMatch } = require("../gst-reconciliation/duplicate-invoice-detector.js");
 const { RECONCILIATION_REASONS } = require("../gst-reconciliation/reconciliation-reason-list.js");
+const { ROLE_LABELS } = require("../gst-reconciliation/gst-role-recognizer.js");
 
 /*
  * gst-report-writer.js
@@ -1317,7 +1318,7 @@ const GST_SUMMARY_ROW_TRACEABILITY = {
   "Priority-1 threshold for RCM / Ineligible ITC (Top Issues ranking, sidebar)": { derivedFrom: ["Total tax per 2A"] },
 };
 
-async function writeSummarySheet(context, summary, sheetNames, materialityThreshold) {
+async function writeSummarySheet(context, summary, sheetNames, materialityThreshold, classificationNote) {
   const sheet = await getOrCreateCleanSheet(context, "GST - Summary");
 
   const rows = [
@@ -1370,6 +1371,20 @@ async function writeSummarySheet(context, summary, sheetNames, materialityThresh
   rows.push(["  Rule: " + MATERIALITY_PERCENT * 100 + "% of 'Total tax per 2A' (above) — items below this still appear in Top Issues, just not in the default top 5", ""]);
   rows.push(["", ""]);
   rows.push(["This is a PROPOSED reconciliation for review — nothing here has been filed, claimed, or reversed automatically. Every figure traces back to one of the sheets referenced above.", ""]);
+
+  // Audit trail: the user picked this sheet's role via the ambiguous-role
+  // prompt despite a structural signal pointing the other way (see
+  // mentor-gst-role-interpretation-ui.js's contradiction sanity-check) and
+  // chose to proceed anyway. Doesn't change any figure above — purely a
+  // record that this classification was a human override, not an
+  // auto-recognition, so a later reviewer isn't left to rediscover it.
+  if (classificationNote) {
+    rows.push(["", ""]);
+    rows.push([
+      "Classification note: '" + classificationNote.sheetName + "' was classified as " + ROLE_LABELS[classificationNote.chosenRole] + " by user override — " + classificationNote.note + ".",
+      "",
+    ]);
+  }
 
   const range = sheet.getRangeByIndexes(0, 0, rows.length, 2);
   range.values = rows;
@@ -1442,7 +1457,7 @@ async function writeGstReconciliationReport(context, data) {
       data.sheetNames
     ),
   ];
-  await writeSummarySheet(context, summary, data.sheetNames, materialityThreshold); // no row-level identity — not part of review-note preservation or Top Issues
+  await writeSummarySheet(context, summary, data.sheetNames, materialityThreshold, data.classificationNote); // no row-level identity — not part of review-note preservation or Top Issues
   await context.sync();
 
   // Reviewer Status/Note preservation totals across every sheet that has

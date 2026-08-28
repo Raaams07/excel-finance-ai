@@ -33,6 +33,23 @@ const GST_ROLES = ["gstr2a", "gstr2b", "purchase_register"];
 
 const MIN_SCORE_TO_RECOGNIZE = 5;
 const MIN_MARGIN_TO_RECOGNIZE = 2;
+// Margin required for "high" confidence (below this but still recognized is
+// "medium") — pulled out as a named constant because it now does double
+// duty: it also draws the line for when a gstr2a/gstr2b result is trusted
+// to auto-classify versus routed to the ambiguous-role fallback prompt (see
+// ambiguousBetween below) — "both signals required for automatic
+// high-confidence classification" means exactly this margin.
+const HIGH_CONFIDENCE_MARGIN = 4;
+
+// True for either ordering of the pair — the two roles confirmed, on a real
+// client workbook, to score close enough to each other that "medium"
+// confidence isn't trustworthy enough to auto-classify without asking (a
+// split-tax GSTR-2B reconciliation export scored gstr2a:14 / gstr2b:11 —
+// margin 3, comfortably clearing MIN_MARGIN_TO_RECOGNIZE and returning a
+// confident-looking but WRONG "gstr2a" result).
+function isGstr2aGstr2bPair(roleA, roleB) {
+  return (roleA === "gstr2a" && roleB === "gstr2b") || (roleA === "gstr2b" && roleB === "gstr2a");
+}
 
 const ROLE_LABELS = {
   gstr2a: "GSTR-2A (auto-drafted supplier data)",
@@ -145,6 +162,30 @@ function scoreRole(identifiedColumns, role) {
   return { score, matchedRules };
 }
 
+// Strong-negative-weight threshold shared with each role's own rule set
+// above (-4 and -5 are the two negative weights in use) — a rule at or
+// below this isn't just "doesn't help," it's specifically designed to fire
+// when a sheet carries a signal that belongs to a DIFFERENT role, so a
+// match here is a genuine structural contradiction, not a coin flip.
+const CONTRADICTION_WEIGHT_THRESHOLD = -4;
+
+// Used by the ambiguous-role fallback UI AFTER a user picks a role for a
+// sheet gst-role-recognizer.js couldn't confidently place itself: does the
+// role they picked have its own strong-negative rule actually firing on
+// this sheet's real columns? If so, that's the same evidence the recognizer
+// itself would have used to argue against that role — worth surfacing back
+// to the user before their answer is remembered, not silently accepted.
+// Returns the contradicting rule ({label, weight}) or null.
+function findContradictingRoleSignal(role, columns) {
+  const rules = ROLE_RULES[role] || [];
+  for (const rule of rules) {
+    if (rule.weight <= CONTRADICTION_WEIGHT_THRESHOLD && rule.test(columns)) {
+      return { label: rule.label, weight: rule.weight };
+    }
+  }
+  return null;
+}
+
 // A sheet with no GSTIN column at all isn't either role — both a GSTR-2A
 // export and a purchase register are, by definition, per-supplier records,
 // and the GSTIN is the one field GST law requires to identify a supplier.
@@ -152,7 +193,7 @@ function recognizeGstRole(sheetSignals, values, headerRowIndex) {
   const columns = identifyGstColumns(sheetSignals, values, headerRowIndex);
 
   if (columns.gstin === null) {
-    return { role: "unknown", label: ROLE_LABELS.unknown, confidence: "none", scores: {}, matchedRules: [], columns, reason: "no column matches the legal GSTIN format" };
+    return { role: "unknown", label: ROLE_LABELS.unknown, confidence: "none", scores: {}, matchedRules: [], columns, reason: "no column matches the legal GSTIN format", ambiguousBetween: null };
   }
 
   const scored = GST_ROLES.map((role) => ({ role, ...scoreRole(columns, role) }));
@@ -164,6 +205,18 @@ function recognizeGstRole(sheetSignals, values, headerRowIndex) {
   const best = scored[0];
   const runnerUp = scored[1];
   const margin = best.score - runnerUp.score;
+
+  // Populated whenever the top two candidates are specifically gstr2a and
+  // gstr2b and the margin between them isn't enough for HIGH confidence —
+  // covers both the "too close to even call it 'unknown' vs 'recognized'"
+  // case AND the case where a role IS confidently (medium) returned below
+  // but shouldn't be auto-trusted. Left null for every other situation
+  // (fully unrecognized sheets, purchase_register involved, high-confidence
+  // gstr2a/gstr2b) so nothing else about this function's behavior changes.
+  const ambiguousBetween =
+    best.score >= MIN_SCORE_TO_RECOGNIZE && isGstr2aGstr2bPair(best.role, runnerUp.role) && margin < HIGH_CONFIDENCE_MARGIN
+      ? [best.role, runnerUp.role]
+      : null;
 
   if (best.score < MIN_SCORE_TO_RECOGNIZE || margin < MIN_MARGIN_TO_RECOGNIZE) {
     return {
@@ -177,10 +230,11 @@ function recognizeGstRole(sheetSignals, values, headerRowIndex) {
         best.score < MIN_SCORE_TO_RECOGNIZE
           ? `no role scored at least ${MIN_SCORE_TO_RECOGNIZE} (best was ${best.role} at ${scores[best.role]})`
           : `${best.role} (${scores[best.role]}) didn't clear ${runnerUp.role} (${scores[runnerUp.role]}) by the required margin of ${MIN_MARGIN_TO_RECOGNIZE}`,
+      ambiguousBetween,
     };
   }
 
-  const confidence = margin >= 4 ? "high" : "medium";
+  const confidence = margin >= HIGH_CONFIDENCE_MARGIN ? "high" : "medium";
 
   return {
     role: best.role,
@@ -189,9 +243,19 @@ function recognizeGstRole(sheetSignals, values, headerRowIndex) {
     scores,
     matchedRules: best.matchedRules,
     columns,
+    ambiguousBetween,
   };
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { recognizeGstRole, GST_ROLES, ROLE_LABELS, MIN_SCORE_TO_RECOGNIZE, MIN_MARGIN_TO_RECOGNIZE };
+  module.exports = {
+    recognizeGstRole,
+    GST_ROLES,
+    ROLE_LABELS,
+    ROLE_RULES,
+    MIN_SCORE_TO_RECOGNIZE,
+    MIN_MARGIN_TO_RECOGNIZE,
+    HIGH_CONFIDENCE_MARGIN,
+    findContradictingRoleSignal,
+  };
 }

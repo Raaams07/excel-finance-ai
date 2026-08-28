@@ -44,6 +44,10 @@ const { detectIneligibleItcForSheet } = require("../gst-reconciliation/ineligibl
 const { findDuplicateInvoices } = require("../gst-reconciliation/duplicate-invoice-detector.js");
 const { runStandingValidators } = require("../gst-reconciliation/gst-validation.js");
 const { writeGstReconciliationReportGstr2b, GST2B_REPORT_SHEET_NAMES } = require("./gst-report-writer-2b.js");
+const { buildStepTwoTotals } = require("./gst-report-writer.js");
+const { buildGstSummaryGstr2b } = require("../gst-reconciliation/gst-summary-builder-2b.js");
+const { checkMidProcessRolePlausibility } = require("../gst-reconciliation/gst-mid-process-plausibility-check.js");
+const { mentorShowGstAmbiguousRolePrompt } = require("./mentor-gst-role-interpretation-ui.js");
 
 let mentorGst2bLogAction = null;
 let mentorGst2bAppendAuditLogRow = null;
@@ -152,9 +156,19 @@ function mentorComputeGst2bReconciliation(gstr2bSheet, booksSheet) {
     crossSheetWrongHeadVerification.disagreementCount +
     rcmVerification.disagreementCount;
 
+  // Populated only when the user picked gstr2b for THIS sheet via the
+  // ambiguous-role prompt despite a structural signal pointing at gstr2a
+  // (see mentor-gst-role-interpretation-ui.js's contradiction sanity-check)
+  // — an audit trail for the report, not something that changes any
+  // reconciliation figure.
+  const classificationNote = gstr2bSheet.result.overriddenDespiteContradiction
+    ? { sheetName: gstr2bSheet.sheetName, chosenRole: gstr2bSheet.result.role, note: gstr2bSheet.result.contradictionNote }
+    : null;
+
   return {
     key: mentorGst2bWorkbookKey(gstr2bSheet.sheetName, booksSheet.sheetName),
     sheetNames: { gstr2b: gstr2bSheet.sheetName, books: booksSheet.sheetName },
+    classificationNote,
     gstr2bHeaderRowIndex: gstr2bInput.headerRowIndex,
     booksHeaderRowIndex: booksInput.headerRowIndex,
     comparisonSummary,
@@ -185,6 +199,7 @@ function mentorComputeGst2bReconciliation(gstr2bSheet, booksSheet) {
 function buildGst2bReportWriterData(proposal) {
   return {
     sheetNames: proposal.sheetNames,
+    classificationNote: proposal.classificationNote,
     gstr2bHeaderRowIndex: proposal.gstr2bHeaderRowIndex,
     booksHeaderRowIndex: proposal.booksHeaderRowIndex,
     comparisonSummary: proposal.comparisonSummary,
@@ -243,7 +258,7 @@ function mentorHideGst2bProposalCard() {
 // sheets: the already-loaded { items: [{name}, ...] } collection from the
 // caller's own scan (mentor-gst-reconciliation-ui.js's mentorScanForGstReconciliation)
 // — reused rather than reloaded, since the caller already has it.
-async function mentorHandleGstr2bWorkflow(context, workflow, sheets) {
+async function mentorHandleGstr2bWorkflow(context, workflow, sheets, onScanRequested) {
   const gstr2bSheet = workflow.sheets.gstr2b;
   const booksSheet = workflow.sheets.purchaseRegister;
   const key = mentorGst2bWorkbookKey(gstr2bSheet.sheetName, booksSheet.sheetName);
@@ -275,6 +290,36 @@ async function mentorHandleGstr2bWorkflow(context, workflow, sheets) {
   );
 
   const proposal = mentorComputeGst2bReconciliation(gstr2bSheet, booksSheet);
+
+  // Same second checkpoint as the 2A workflow (mentor-gst-reconciliation-
+  // ui.js) — a sheet that scored confidently for gstr2b can still be
+  // wrong, only visible once the actual results look implausible under
+  // that assumption. See gst-mid-process-plausibility-check.js and that
+  // file's own comment for the full rationale; skipped once the user has
+  // already confirmed keeping this role despite a warning.
+  if (!gstr2bSheet.result.overriddenDespiteContradiction) {
+    const stepTwoTotals = buildStepTwoTotals(proposal.wrongHeadResult, proposal.crossSheetWrongHeadResult, proposal.rcmBySource, proposal.itcBySource, proposal.dupBySource, proposal.rateMismatchBySource);
+    const summary = buildGstSummaryGstr2b(proposal.comparisonSummary, stepTwoTotals, proposal.invoiceLevelExtrasResult);
+    const plausibility = checkMidProcessRolePlausibility(proposal.comparisonSummary, summary.totalTaxPer2B, summary.totalTaxPerBooks);
+
+    if (plausibility.implausible) {
+      const reasonText = plausibility.signals.map((s) => s.detail).join("; ");
+      console.log("MENTOR GST2B reconciliation: '" + key + "' — reconciliation results look implausible assuming gstr2b (" + reasonText + "); asking the user to confirm the role before proposing anything");
+      mentorShowGstAmbiguousRolePrompt(
+        [
+          {
+            sheetName: gstr2bSheet.sheetName,
+            candidates: ["gstr2a", "gstr2b"],
+            columns: gstr2bSheet.result.columns,
+            seedAsContradiction: { chosenRole: "gstr2b", contradiction: { label: reasonText, kind: "implausible_results" } },
+          },
+        ],
+        onScanRequested
+      );
+      return;
+    }
+  }
+
   proposal.alreadyGenerated = alreadyGenerated;
   proposal.dataHashSettingKey = hashSettingKey;
   proposal.currentDataHash = currentDataHash;
