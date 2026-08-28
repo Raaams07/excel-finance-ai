@@ -42,7 +42,8 @@ const { buildGstSummary } = require("../gst-reconciliation/gst-summary-builder.j
 const { checkMidProcessRolePlausibility } = require("../gst-reconciliation/gst-mid-process-plausibility-check.js");
 const { extractDistinctVendors } = require("./ineligible-itc-vendor-extraction.js");
 const { MENTOR_OWNED_SHEET_NAMES } = require("./mentor-sheet-memory-ui.js");
-const { mentorResolveGstColumns, mentorShowColumnMemoryQueue, mentorHideColumnMemoryQueue, COLUMN_MEMORY_SHEET_NAME } = require("./mentor-column-memory-ui.js");
+const { mentorResolveGstColumns, mentorShowColumnMemoryQueue, mentorHideColumnMemoryQueue, mentorForceColumnFieldReask, COLUMN_MEMORY_SHEET_NAME } = require("./mentor-column-memory-ui.js");
+const { checkLoadBearingColumnSignal } = require("../gst-reconciliation/gst-load-bearing-column-check.js");
 const {
   applyGstRoleOverrides,
   identifyUnresolvedGstinSheets,
@@ -334,6 +335,35 @@ async function mentorHandleGstr2aWorkflow(context, workflow, sheets, roleResults
   // shape to what identifyGstColumns() has always returned.
   const resolvedGstr2aSheet = { ...gstr2aSheet, result: { ...gstr2aSheet.result, columns: { ...gstr2aSheet.result.columns, ...resolution.resolvedColumns.gstr2a } } };
   const resolvedBooksSheet = { ...booksSheet, result: { ...booksSheet.result, columns: { ...booksSheet.result.columns, ...resolution.resolvedColumns.books } } };
+
+  // Zeroth checkpoint, before any reconciliation math runs at all: a
+  // missing or structurally-empty Taxable Value column makes every number
+  // downstream meaningless regardless of role (see
+  // gst-load-bearing-column-check.js) — confirmed on a real workbook where
+  // a manual reconciliation working paper got matched as if it were raw
+  // 2A source data; its Taxable Value column had ZERO candidates, yet
+  // every OTHER required field was present, so column resolution above
+  // didn't block, and the resulting bad numbers only surfaced as an opaque
+  // write-time crash. Checked on BOTH sheets, and checked before Signals 1
+  // and 2 (gst-mid-process-plausibility-check.js) — a vendor match rate
+  // computed from a broken Taxable Value column isn't trustworthy evidence
+  // either way, so there's nothing to gain by checking plausibility first.
+  const gstr2aColumnSignal = checkLoadBearingColumnSignal(resolvedGstr2aSheet.result.columns, resolvedGstr2aSheet.result.values, resolvedGstr2aSheet.result.headerRowIndex);
+  const booksColumnSignal = checkLoadBearingColumnSignal(resolvedBooksSheet.result.columns, resolvedBooksSheet.result.values, resolvedBooksSheet.result.headerRowIndex);
+  const brokenColumnSheet = gstr2aColumnSignal ? { sheetKey: "gstr2a", sheet: resolvedGstr2aSheet, signal: gstr2aColumnSignal } : booksColumnSignal ? { sheetKey: "books", sheet: resolvedBooksSheet, signal: booksColumnSignal } : null;
+
+  if (brokenColumnSheet) {
+    console.log(
+      "MENTOR GST reconciliation: '" + key + "' — Taxable Value on '" + brokenColumnSheet.sheet.sheetName + "' looks unusable (" + brokenColumnSheet.signal.detail + "); forcing a fresh column prompt instead of reconciling against it"
+    );
+    await mentorForceColumnFieldReask(
+      { clientId, sheetKey: brokenColumnSheet.sheetKey, sheetName: brokenColumnSheet.sheet.sheetName, sheetSignals: brokenColumnSheet.sheet.result.sheetSignals, fieldName: "taxableValue" },
+      mentorScanForGstReconciliation,
+      mentorGstAppendAuditLogRow,
+      mentorGstLogAction
+    );
+    return;
+  }
 
   console.log("MENTOR GST reconciliation: '" + key + "' — columns resolved, computing...");
   const proposal = mentorComputeGstReconciliation(resolvedGstr2aSheet, resolvedBooksSheet);

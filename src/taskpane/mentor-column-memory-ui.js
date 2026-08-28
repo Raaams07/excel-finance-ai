@@ -55,10 +55,10 @@
  * checked first and always wins for that client's own future scans.
  */
 
-const { resolveColumnField, rememberColumnField } = require("../gst-reconciliation/column-memory.js");
+const { resolveColumnField, rememberColumnField, updateStoredColumnField } = require("../gst-reconciliation/column-memory.js");
 const { fieldsInPlay } = require("../gst-reconciliation/gst-column-ambiguity-rules.js");
 const { findCrossSheetColumnMatch } = require("../gst-reconciliation/gst-cross-sheet-column-search.js");
-const { normalizeHeaderText } = require("../sheet-classifier/structural-signature.js");
+const { computeStructuralSignature, normalizeHeaderText } = require("../sheet-classifier/structural-signature.js");
 const { BrowserSheetMemoryStore } = require("../sheet-classifier/browser-sheet-memory-store.js");
 const { FallbackSheetMemoryStore } = require("../sheet-classifier/fallback-sheet-memory-store.js");
 const { WorkbookColumnMemoryStore, SHEET_NAME: COLUMN_MEMORY_SHEET_NAME } = require("./mentor-workbook-column-memory-store.js");
@@ -229,6 +229,33 @@ async function mentorResolveGstColumns({ clientId, gstr2aSheet, booksSheet, role
   }
 
   return { blocked: pendingPrompts.length > 0, resolvedColumns, pendingPrompts };
+}
+
+// Forces ONE field on ONE sheet back into a fresh "needs_input" prompt —
+// used by gst-load-bearing-column-check.js's mid-process checkpoint when a
+// field that's already been "resolved" (whether by memory, cross-sheet
+// search, or a genuine user pick) turns out to be unusable: missing
+// entirely, or reading as structurally empty. Silently re-running
+// resolveColumnField would just hand back the SAME stale answer, since Tier
+// 2 memory doesn't know anything went wrong downstream — so this clears the
+// one field from memory first (updateStoredColumnField), then resolves
+// fresh, before queuing exactly like a normal blocked prompt. Reuses
+// column-memory.js's real signature computation and resolution path
+// end-to-end rather than hand-building a prompt shape, so a subsequent
+// rememberColumnField() call behaves identically to any other answer.
+async function mentorForceColumnFieldReask({ clientId, sheetKey, sheetName, sheetSignals, fieldName }, onAllResolved, appendAuditLogRow, logAction) {
+  const { signature } = computeStructuralSignature(sheetSignals);
+  await updateStoredColumnField({ clientId, structuralSignature: signature, fieldName, newHeaderText: null, store: mentorColumnMemoryStore });
+
+  const allColumnIndices = sheetSignals.columns.map((c) => c.index);
+  const resolved = await resolveColumnField({ clientId, sheetName, sheetSignals, fieldName, candidateIndices: [], allColumnIndices, store: mentorColumnMemoryStore });
+
+  // Expected to always be "needs_input" here (memory for this field was
+  // just cleared above) — the status check is defensive, not load-bearing.
+  if (resolved.status !== "needs_input") return;
+
+  const prompt = { sheetKey, clientId, sheetSignals, reason: "load_bearing_column_unusable", suggestion: null, ...resolved };
+  mentorShowColumnMemoryQueue([prompt], onAllResolved, appendAuditLogRow, logAction);
 }
 
 // prompts includes every field still unresolved, INCLUDING ones the user
@@ -425,6 +452,7 @@ if (typeof module !== "undefined" && module.exports) {
     mentorResolveGstColumns,
     mentorShowColumnMemoryQueue,
     mentorHideColumnMemoryQueue,
+    mentorForceColumnFieldReask,
     COLUMN_MEMORY_SHEET_NAME,
     mentorColumnMemoryStore,
     mentorColumnMemoryWriteAuditLog,
