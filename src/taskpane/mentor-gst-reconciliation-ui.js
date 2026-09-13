@@ -183,10 +183,10 @@ async function mentorScanForGstReconciliation() {
         if (MENTOR_OWNED_SHEET_NAMES.has(s.name)) continue;
         try {
           const usedRange = s.getUsedRangeOrNullObject();
-          usedRange.load("values, numberFormat, isNullObject");
+          usedRange.load("values, numberFormat, formulas, isNullObject");
           await context.sync();
           if (usedRange.isNullObject) continue;
-          rawSheets.push({ name: s.name, values: usedRange.values, numberFormats: usedRange.numberFormat });
+          rawSheets.push({ name: s.name, values: usedRange.values, numberFormats: usedRange.numberFormat, formulas: usedRange.formulas });
         } catch (sheetError) {
           console.error("MENTOR GST reconciliation: failed to read sheet '" + s.name + "' — skipping it this scan", sheetError);
         }

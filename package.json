@@ -23,6 +23,7 @@
     "start": "office-addin-debugging start manifest.xml",
     "stop": "office-addin-debugging stop manifest.xml",
     "test:classifier": "node src/sheet-classifier/regression-test.js",
+    "test:signal-extractor-formula": "node src/sheet-classifier/signal-extractor-formula-test.js",
     "test:sheet-memory": "node src/sheet-classifier/sheet-memory-test.js",
     "test:sheet-block-segmenter": "node src/sheet-classifier/sheet-block-segmenter-test.js",
     "test:sheet-label-plausibility": "node src/sheet-classifier/sheet-label-plausibility-test.js",

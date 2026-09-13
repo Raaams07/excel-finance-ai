@@ -18,10 +18,10 @@ const { identifyGstWorkflow } = require("./gst-workflows.js");
 const { reconcileGstr2aVsBooks } = require("./gstr2a-vs-books-reconciler.js");
 
 function recognizeGstSheets(sheets) {
-  // sheets: [{ name, values, numberFormats? }, ...]
+  // sheets: [{ name, values, numberFormats?, formulas? }, ...]
   const results = {};
   for (const sheet of sheets) {
-    const sheetSignals = extractSheetSignals(sheet.name, sheet.values, { numberFormats: sheet.numberFormats });
+    const sheetSignals = extractSheetSignals(sheet.name, sheet.values, { numberFormats: sheet.numberFormats, formulas: sheet.formulas });
     const headerRowIndex = sheetSignals.headerRowIndex;
     const roleResult = recognizeGstRole(sheetSignals, sheet.values, headerRowIndex);
     results[sheet.name] = { ...roleResult, sheetSignals, values: sheet.values, headerRowIndex };

@@ -18,20 +18,29 @@ function readWorkbookSheets(filePath) {
 
     const ref = ws["!ref"];
     let numberFormats = null;
+    let formulas = null;
     if (ref) {
       const range = XLSX.utils.decode_range(ref);
       numberFormats = [];
+      formulas = [];
       for (let r = range.s.r; r <= range.e.r; r++) {
-        const row = [];
+        const formatRow = [];
+        const formulaRow = [];
         for (let c = range.s.c; c <= range.e.c; c++) {
           const cell = ws[XLSX.utils.encode_cell({ r, c })];
-          row.push(cell && cell.z ? cell.z : undefined);
+          formatRow.push(cell && cell.z ? cell.z : undefined);
+          // SheetJS exposes a formula cell's ".f" WITHOUT the leading "=" —
+          // prepended here so downstream code (signal-extractor.js's
+          // isFormulaCell) can use the same "=" convention Office.js's own
+          // range.formulas already uses, regardless of which reader sourced it.
+          formulaRow.push(cell && cell.f ? "=" + cell.f : undefined);
         }
-        numberFormats.push(row);
+        numberFormats.push(formatRow);
+        formulas.push(formulaRow);
       }
     }
 
-    return { name, values, numberFormats };
+    return { name, values, numberFormats, formulas };
   });
 }
 

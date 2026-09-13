@@ -327,6 +327,9 @@ function mentorRenderNextColumnMemoryPrompt() {
     if (isSuggested) {
       html += "<div style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;font-size:10px;letter-spacing:0.03em;text-transform:uppercase;color:var(--green);margin-bottom:2px;\">Suggested — matches '" + mentorColumnMemoryEscapeHtml(p.suggestion.sourceSheetName) + "'</div>";
     }
+    if (c.isFormulaDriven) {
+      html += "<div style=\"font-family:'Space Grotesk','Segoe UI',sans-serif;font-weight:500;font-size:10px;letter-spacing:0.03em;text-transform:uppercase;color:var(--amber, #B8860B);margin-bottom:2px;\">⚠ Looks computed, not raw data — most cells hold a formula</div>";
+    }
     html += "<strong class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;color:var(--ink);\">" + mentorColumnMemoryEscapeHtml(c.header || "(blank header)") + "</strong><br/>";
     html += "<span class='mentor-mono' style=\"font-family:'JetBrains Mono','Consolas',monospace;color:var(--ink-soft);font-size:11px;\">e.g. " + preview + "</span></div>";
   });

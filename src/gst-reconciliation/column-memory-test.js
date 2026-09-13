@@ -61,6 +61,46 @@ async function runNoStoredRecord() {
   console.log("");
 }
 
+// Confirmed on a real client workbook: a formula-driven "Difference"
+// column (Books CGST minus 2B CGST) was offered as a CGST candidate
+// indistinguishable from real data at a glance — this is what
+// resolveColumnField() now surfaces to the picker UI to flag it.
+async function runCandidatesFlagFormulaDrivenColumns() {
+  console.log("-- needs_input candidates flag a formula-driven 'Difference' column --\n");
+  const store = new BaseSheetMemoryStore();
+
+  const values = [
+    ["GSTIN", "Books CGST", "2B CGST", "Difference"],
+    ["29AAAPL2356Q1Z8", 900, 850, 50],
+    ["29AAAPL2356Q1Z8", 800, 800, 0],
+  ];
+  const formulas = [
+    [undefined, undefined, undefined, undefined],
+    [undefined, undefined, undefined, "=B2-C2"],
+    [undefined, undefined, undefined, "=B3-C3"],
+  ];
+  const sheetSignals = extractSheetSignals("2B vs Books", values, { formulas });
+
+  const result = await resolveColumnField({
+    clientId: CLIENT_ID,
+    sheetName: "2B vs Books",
+    sheetSignals,
+    fieldName: "cgst",
+    candidateIndices: [1, 2, 3],
+    allColumnIndices: [0, 1, 2, 3],
+    store,
+  });
+
+  const booksCgst = result.candidates.find((c) => c.header === "Books CGST");
+  const twoBCgst = result.candidates.find((c) => c.header === "2B CGST");
+  const difference = result.candidates.find((c) => c.header === "Difference");
+
+  pass(difference.isFormulaDriven === true, "the computed 'Difference' column is flagged isFormulaDriven");
+  pass(booksCgst.isFormulaDriven === false && twoBCgst.isFormulaDriven === false, "the two real raw-value columns are not flagged");
+
+  console.log("");
+}
+
 async function runRememberThenResolve() {
   console.log("-- Remember, then re-resolve the SAME signature: resolves silently --\n");
   const store = new BaseSheetMemoryStore();
@@ -226,6 +266,7 @@ async function run() {
   await runShapeDriftFuzzyMatch();
   await runTwoFieldsDontOverwrite();
   await runReviewPanelEditAndReset();
+  await runCandidatesFlagFormulaDrivenColumns();
 
   if (failures > 0) {
     console.log(`${failures} check(s) FAILED.`);

@@ -19,6 +19,20 @@
  * directly in Node against a real .xlsx file, not only inside Excel.
  * A thin Excel-aware wrapper (extractSheetSignalsFromRange) is included
  * at the bottom for when this gets wired into the live add-in.
+ *
+ * KNOWN GAP, not silently glossed over: this module assumes exactly ONE
+ * header row. A real client workpaper can use a two-level merged-header
+ * layout instead — a section label ("Difference", "Liability accounted as
+ * per Books") merged across several columns on the row ABOVE the row this
+ * module actually reads as "the header" (e.g. "CGST"/"SGST"/"IGST" repeated
+ * once per section). Confirmed on a real file: the formula-driven-column
+ * flag (isFormulaDriven, see extractColumnSignals) still correctly fires on
+ * the right column in that case, but the candidate's displayed header text
+ * is just "CGST" — the section name is invisible to every consumer of this
+ * module, since it only ever sees one header row. Not fixed here — the
+ * warning label alone is enough protection to not act on immediately, but
+ * a future pass could thread the nearest merged-section label above the
+ * header row into each column's signal for richer prompt context.
  */
 
 // ---------------------------------------------------------------
@@ -243,12 +257,22 @@ function computeSignStats(numericValuesInOrder) {
   };
 }
 
-function extractColumnSignals(colIndex, header, dataRows, numberFormatRows) {
+// A cell counts as formula-driven when its formulas-grid entry is a string
+// starting with "=" — the same convention Office.js's own range.formulas
+// uses (a formula cell holds the formula text; a plain-value cell holds
+// its literal value, never a leading "="), which xlsx-test-helper.js's
+// SheetJS-backed reading normalizes to match for offline testing.
+function isFormulaCell(value) {
+  return typeof value === "string" && value.startsWith("=");
+}
+
+function extractColumnSignals(colIndex, header, dataRows, numberFormatRows, formulaRows) {
   const typeCounts = { blank: 0, date: 0, numeric: 0, text: 0 };
   const valueCounts = new Map();
   const numericValuesInOrder = [];
   const sampleValues = [];
   let dateSerialFallbackCount = 0;
+  let formulaCount = 0;
 
   for (let r = 0; r < dataRows.length; r++) {
     const value = dataRows[r][colIndex];
@@ -257,6 +281,8 @@ function extractColumnSignals(colIndex, header, dataRows, numberFormatRows) {
 
     typeCounts[type]++;
     if (fromDateSerialFallback) dateSerialFallbackCount++;
+
+    if (formulaRows && isFormulaCell(formulaRows[r][colIndex])) formulaCount++;
 
     if (type === "blank") continue;
 
@@ -295,6 +321,21 @@ function extractColumnSignals(colIndex, header, dataRows, numberFormatRows) {
     monotonic: computeMonotonicSignal(numericValuesInOrder),
     signStats: computeSignStats(numericValuesInOrder),
     sampleValues,
+    formulaCount,
+    // Majority, not "any" — a column with one incidental formula cell
+    // among many raw values is still substantially raw data; a column
+    // that's PREDOMINANTLY formulas (a computed "Difference"/"Variance"
+    // section) is the case worth flagging as not-real-source-data. Ratio
+    // is over NON-BLANK cells (same denominator as pctDate/pctNumeric/
+    // pctText above), not the sheet's full data-row count — confirmed on
+    // a real file where a small comparison section (e.g. 45 populated
+    // rows) sits within a much taller sheet (450+ data rows); dividing by
+    // the full row count diluted an ACTUAL 100%-formula column down to
+    // ~10%, missing it entirely. formulaCount can in principle exceed
+    // nonBlankCount (a formula evaluating to a blank result still counts
+    // as a formula cell but not a non-blank one) — >= 1.0 still correctly
+    // reads as "yes, driven by formulas," so this isn't clamped.
+    isFormulaDriven: nonBlankCount > 0 && formulaCount / nonBlankCount >= 0.5,
   };
 }
 
@@ -304,6 +345,7 @@ function extractColumnSignals(colIndex, header, dataRows, numberFormatRows) {
 function extractSheetSignals(sheetName, values, options) {
   const opts = options || {};
   const numberFormats = opts.numberFormats || null;
+  const formulas = opts.formulas || null;
 
   if (!values || values.length === 0) {
     return { sheetName, headerRowIndex: -1, headerLabels: [], dataRowCount: 0, columnCount: 0, columns: [] };
@@ -313,6 +355,7 @@ function extractSheetSignals(sheetName, values, options) {
   const dataStartRow = headerRowIndex === -1 ? 0 : headerRowIndex + 1;
   const dataRows = values.slice(dataStartRow);
   const numberFormatRows = numberFormats ? numberFormats.slice(dataStartRow) : null;
+  const formulaRows = formulas ? formulas.slice(dataStartRow) : null;
 
   const columnCount = values.reduce((max, row) => Math.max(max, row.length), 0);
   const headerLabels = headerRowIndex === -1 ? [] : values[headerRowIndex];
@@ -320,7 +363,7 @@ function extractSheetSignals(sheetName, values, options) {
   const columns = [];
   for (let c = 0; c < columnCount; c++) {
     const header = headerLabels[c];
-    const signals = extractColumnSignals(c, header, dataRows, numberFormatRows);
+    const signals = extractColumnSignals(c, header, dataRows, numberFormatRows, formulaRows);
     columns.push(signals);
   }
 

@@ -80,7 +80,12 @@ async function resolveColumnField({ clientId, sheetName, sheetSignals, fieldName
   const pickFrom = candidateIndices.length > 0 ? candidateIndices : allColumnIndices;
   const candidates = pickFrom.map((idx) => {
     const col = sheetSignals.columns.find((c) => c.index === idx);
-    return { index: idx, header: col ? col.header : null, sampleValues: col ? col.sampleValues : [] };
+    // isFormulaDriven (signal-extractor.js) — surfaced so the picker UI can
+    // flag a candidate that's predominantly formula-computed (e.g. a
+    // "Difference"/"Variance" section) rather than raw source data, since
+    // its sample values look like ordinary numbers with nothing else to
+    // distinguish it from a real column at a glance.
+    return { index: idx, header: col ? col.header : null, sampleValues: col ? col.sampleValues : [], isFormulaDriven: col ? !!col.isFormulaDriven : false };
   });
 
   return {
